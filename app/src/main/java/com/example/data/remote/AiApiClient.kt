@@ -592,6 +592,11 @@ object AiApiClient {
                         sb.append("【附加文件: ").append(att.name).append(" (").append(att.mimeType).append(")】\n\n")
                     }
                 }
+                AttachmentType.ARCHIVE -> {
+                    if (att.textContent.isNotEmpty()) {
+                        sb.append(att.textContent).append("\n\n")
+                    }
+                }
                 AttachmentType.IMAGE -> Unit
             }
         }

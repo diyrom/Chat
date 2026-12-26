@@ -130,6 +130,11 @@ import com.example.ui.components.PasteCodeDialog
 import com.example.ui.components.ReasoningAccordion
 import com.example.ui.components.VideoPlayerDialog
 import com.example.ui.components.VideoTaskCard
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.FolderZip
+import com.example.data.local.RepackResult
+import com.example.ui.components.CleanupConfirmCard
+import com.example.ui.components.ZipExportCard
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.StatusAmber
 import com.example.ui.theme.StatusGreen
@@ -149,6 +154,7 @@ fun ChatScreen(
     onTogglePinConversation: (String, Boolean) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onSelectProviderModel: (String, String) -> Unit,
+    onToggleAutoRoute: (Boolean) -> Unit,
     onComposerModeChange: (ComposerMode) -> Unit,
     onImportAttachment: (Uri, AttachmentType?) -> Unit,
     onAddPastedCode: (String, String, String) -> Unit,
@@ -159,7 +165,9 @@ fun ChatScreen(
     onDeleteMessage: (String) -> Unit,
     onDeleteVideoTask: (String) -> Unit,
     onSpeakMessage: (String, String) -> Unit,
-    onStopSpeaking: () -> Unit
+    onStopSpeaking: () -> Unit,
+    onConfirmCleanup: () -> Unit,
+    onDismissCleanup: () -> Unit
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -369,6 +377,18 @@ fun ChatScreen(
                         modifier = Modifier.testTag("drawer_video_studio_item")
                     )
                     NavigationDrawerItem(
+                        icon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                        label = {
+                            Text("文件与空间 · ${formatFileSize(state.storageSummary.totalBytes)}")
+                        },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            onNavigate(AppScreen.WORKSPACE)
+                        },
+                        modifier = Modifier.testTag("drawer_workspace_item")
+                    )
+                    NavigationDrawerItem(
                         icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                         label = { Text("偏好设置") },
                         selected = false,
@@ -396,7 +416,8 @@ fun ChatScreen(
                 ChatTopBar(
                     providerName = state.activeProvider?.name,
                     modelName = state.activeModel.ifBlank { state.activeProvider?.defaultModel.orEmpty() },
-                    isKeyReady = state.activeProvider?.hasKeyOrLocal == true,
+                    autoRouteEnabled = state.preferences.autoRouteEnabled,
+                    isKeyReady = state.providers.any { it.hasKeyOrLocal },
                     onMenuClick = { scope.launch { drawerState.open() } },
                     onModelPillClick = { showModelSwitcher = true },
                     onNewChatClick = onNewChat,
@@ -462,8 +483,10 @@ fun ChatScreen(
                                         isSpeaking = isThisSpeaking,
                                         isSynthesizingVoice = isThisSynth,
                                         linkedVideoTask = linkedVideo,
+                                        linkedZipExport = state.messageZipExports[msg.id],
                                         onPlayVideo = { activeVideoPlayer = it },
                                         onDeleteVideo = onDeleteVideoTask,
+                                        onOpenWorkspace = { onNavigate(AppScreen.WORKSPACE) },
                                         onSpeakToggle = { onSpeakMessage(msg.id, displayText) },
                                         onRegenerate = { onRegenerateMessage(msg) },
                                         onDelete = { onDeleteMessage(msg.id) }
@@ -471,6 +494,18 @@ fun ChatScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                AnimatedVisibility(visible = state.pendingCleanupPlan != null) {
+                    state.pendingCleanupPlan?.let { plan ->
+                        CleanupConfirmCard(
+                            plan = plan,
+                            previewHint = state.pendingCleanupHint,
+                            onConfirm = onConfirmCleanup,
+                            onDismiss = onDismissCleanup,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                 }
 
@@ -524,6 +559,8 @@ fun ChatScreen(
             onPickDocument = {
                 docPicker.launch(
                     arrayOf(
+                        "application/zip",
+                        "application/x-zip-compressed",
                         "application/pdf",
                         "text/*",
                         "application/json",
@@ -551,6 +588,8 @@ fun ChatScreen(
             providers = state.providers,
             activeProviderId = state.activeProvider?.id,
             activeModel = state.activeModel,
+            autoRouteEnabled = state.preferences.autoRouteEnabled,
+            onToggleAutoRoute = onToggleAutoRoute,
             onSelect = onSelectProviderModel,
             onManageProviders = { onNavigate(AppScreen.PROVIDERS) },
             onDismiss = { showModelSwitcher = false }
@@ -607,6 +646,7 @@ fun ChatScreen(
 private fun ChatTopBar(
     providerName: String?,
     modelName: String,
+    autoRouteEnabled: Boolean,
     isKeyReady: Boolean,
     onMenuClick: () -> Unit,
     onModelPillClick: () -> Unit,
@@ -640,21 +680,38 @@ private fun ChatTopBar(
                     .clickable(onClick = onModelPillClick)
                     .testTag("model_switcher_pill"),
                 shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                color = if (autoRouteEnabled) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                }
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (isKeyReady) StatusGreen else StatusAmber)
-                    )
+                    if (autoRouteEnabled) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = "自动路由已开启",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (isKeyReady) StatusGreen else StatusAmber)
+                        )
+                    }
                     Text(
-                        text = if (modelName.isNotBlank()) modelName else (providerName ?: "点击配置 API"),
+                        text = when {
+                            autoRouteEnabled -> "自动路由"
+                            modelName.isNotBlank() -> modelName
+                            else -> providerName ?: "点击配置 API"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -988,8 +1045,10 @@ private fun AssistantMessageItem(
     isSpeaking: Boolean,
     isSynthesizingVoice: Boolean,
     linkedVideoTask: VideoTaskEntity?,
+    linkedZipExport: RepackResult?,
     onPlayVideo: (VideoTaskEntity) -> Unit,
     onDeleteVideo: (String) -> Unit,
+    onOpenWorkspace: () -> Unit,
     onSpeakToggle: () -> Unit,
     onRegenerate: () -> Unit,
     onDelete: () -> Unit
@@ -1079,6 +1138,13 @@ private fun AssistantMessageItem(
                 task = linkedVideoTask,
                 onPlayClick = onPlayVideo,
                 onDeleteClick = { onDeleteVideo(linkedVideoTask.id) }
+            )
+        }
+
+        if (linkedZipExport != null) {
+            ZipExportCard(
+                export = linkedZipExport,
+                onOpenWorkspace = onOpenWorkspace
             )
         }
 

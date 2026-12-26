@@ -19,7 +19,8 @@ enum class VideoProtocol(val displayName: String) {
 enum class AttachmentType(val label: String) {
     IMAGE("图片"),
     CODE("代码"),
-    DOCUMENT("文档")
+    DOCUMENT("文档"),
+    ARCHIVE("压缩包")
 }
 
 enum class VideoTaskStatus(val label: String) {
@@ -222,7 +223,8 @@ data class ChatAttachment(
     val localPath: String,
     val language: String = "",
     val lineCount: Int = 0,
-    val textContent: String = ""
+    val textContent: String = "",
+    val workspaceDirPath: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -234,6 +236,7 @@ data class ChatAttachment(
         put("language", language)
         put("lineCount", lineCount)
         put("textContent", textContent)
+        put("workspaceDirPath", workspaceDirPath)
     }
 
     companion object {
@@ -247,7 +250,8 @@ data class ChatAttachment(
             localPath = obj.optString("localPath"),
             language = obj.optString("language"),
             lineCount = obj.optInt("lineCount", 0),
-            textContent = obj.optString("textContent")
+            textContent = obj.optString("textContent"),
+            workspaceDirPath = obj.optString("workspaceDirPath")
         )
 
         fun listToJson(list: List<ChatAttachment>): String {

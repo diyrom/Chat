@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path name="videos" path="videos/" />
+    <files-path name="attachments" path="attachments/" />
+    <files-path name="workspace_exports" path="workspace/exports/" />
     <cache-path name="shared_cache" path="shared/" />
 </paths>

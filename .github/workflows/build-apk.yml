@@ -28,9 +28,21 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
-      - name: Generate debug keystore if missing
+      - name: Restore fixed debug keystore cache
+        uses: actions/cache@v4
+        with:
+          path: debug.keystore
+          key: omnichat-fixed-debug-keystore-v1
+
+      - name: Prepare consistent debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f "debug.keystore" ]; then
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "Restoring debug.keystore from GitHub Secret..."
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+          elif [ ! -f "debug.keystore" ]; then
+            echo "Generating new fixed debug.keystore (will be cached for future updates)..."
             keytool -genkey -v \
               -keystore debug.keystore \
               -storepass android \
@@ -39,7 +51,9 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+              -dname "CN=OmniChat,O=OmniChat,C=CN"
+          else
+            echo "Reusing cached debug.keystore so APK updates install cleanly without conflict."
           fi
 
       - name: Grant execute permission for gradlew

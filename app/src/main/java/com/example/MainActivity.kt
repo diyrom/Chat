@@ -27,6 +27,7 @@ import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.ProvidersScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VideoStudioScreen
+import com.example.ui.screens.WorkspaceScreen
 import com.example.ui.theme.OmniChatTheme
 
 class MainActivity : ComponentActivity() {
@@ -69,6 +70,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onTogglePinConversation = viewModel::togglePinConversation,
                         onDeleteConversation = viewModel::deleteConversation,
                         onSelectProviderModel = viewModel::selectProviderAndModel,
+                        onToggleAutoRoute = viewModel::toggleAutoRoute,
                         onComposerModeChange = viewModel::setComposerMode,
                         onImportAttachment = viewModel::importAttachment,
                         onAddPastedCode = viewModel::addPastedCode,
@@ -79,7 +81,9 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onDeleteMessage = viewModel::deleteMessage,
                         onDeleteVideoTask = viewModel::deleteVideoTask,
                         onSpeakMessage = viewModel::speakMessage,
-                        onStopSpeaking = viewModel::stopSpeaking
+                        onStopSpeaking = viewModel::stopSpeaking,
+                        onConfirmCleanup = viewModel::confirmCleanupPlan,
+                        onDismissCleanup = viewModel::dismissCleanupPlan
                     )
 
                     AppScreen.PROVIDERS -> ProvidersScreen(
@@ -100,6 +104,18 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onOpenProviders = { viewModel.navigateTo(AppScreen.PROVIDERS) },
                         onGenerate = viewModel::generateVideoInStudio,
                         onDeleteTask = viewModel::deleteVideoTask
+                    )
+
+                    AppScreen.WORKSPACE -> WorkspaceScreen(
+                        summary = state.storageSummary,
+                        conversationCount = state.conversations.size,
+                        onBack = { viewModel.navigateTo(AppScreen.CHAT) },
+                        onRefresh = viewModel::refreshStorageSummary,
+                        onDeleteItem = viewModel::deleteWorkspaceItem,
+                        onClearCategory = viewModel::clearWorkspaceCategory,
+                        onPruneKeepLatest = viewModel::pruneKeepLatestFiles,
+                        onKeepLatestConversations = viewModel::keepLatestConversations,
+                        onClearTtsCache = viewModel::clearTtsCache
                     )
 
                     AppScreen.SETTINGS -> SettingsScreen(

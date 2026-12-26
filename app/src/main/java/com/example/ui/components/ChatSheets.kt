@@ -22,22 +22,27 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -59,6 +64,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.data.model.ChatAttachment
 import com.example.data.model.ProviderConfig
 import com.example.data.model.formatFileSize
+import com.example.routing.AutoModelRouter
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.StatusGreen
 
@@ -109,8 +115,8 @@ fun AttachmentPickerSheet(
                 )
                 AttachOptionCard(
                     icon = Icons.Rounded.Description,
-                    title = "上传文件",
-                    subtitle = "PDF / TXT / MD / CSV",
+                    title = "文件 / ZIP",
+                    subtitle = "ZIP自动解压 / PDF / TXT",
                     onClick = { onDismiss(); onPickDocument() },
                     modifier = Modifier
                         .weight(1f)
@@ -340,16 +346,70 @@ fun AttachmentPreviewDialog(
     }
 }
 
+private sealed class PickerRow {
+    data class ProviderHeader(val provider: ProviderConfig, val count: Int) : PickerRow()
+    data class ModelEntry(val provider: ProviderConfig, val model: String, val tags: List<String>) : PickerRow()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelSwitcherSheet(
     providers: List<ProviderConfig>,
     activeProviderId: String?,
     activeModel: String,
+    autoRouteEnabled: Boolean,
+    onToggleAutoRoute: (Boolean) -> Unit,
     onSelect: (providerId: String, model: String) -> Unit,
     onManageProviders: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf("全部") }
+    val filters = listOf("全部", "对话", "视觉", "编程", "推理", "视频")
+
+    val totalModelCount = remember(providers) {
+        providers.sumOf { p ->
+            (listOf(p.defaultModel) + p.availableModels).map { it.trim() }.filter { it.isNotBlank() }.distinct().size
+        }
+    }
+
+    val pickerRows = remember(providers, searchQuery, selectedFilter) {
+        val q = searchQuery.trim().lowercase()
+        val rows = mutableListOf<PickerRow>()
+        providers.forEach { provider ->
+            val allModels = (listOf(provider.defaultModel) + provider.availableModels)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+
+            val filtered = allModels.filter { model ->
+                val matchesSearch = q.isEmpty() ||
+                    model.lowercase().contains(q) ||
+                    provider.name.lowercase().contains(q)
+                if (!matchesSearch) return@filter false
+                when (selectedFilter) {
+                    "对话" -> !AutoModelRouter.isNonChatModel(model)
+                    "视觉" -> AutoModelRouter.isVisionCapable(model)
+                    "编程" -> AutoModelRouter.isCodingStrongModel(model)
+                    "推理" -> AutoModelRouter.isReasoningModel(model)
+                    "视频" -> AutoModelRouter.isVideoModel(model)
+                    else -> true
+                }
+            }
+            if (filtered.isNotEmpty()) {
+                rows.add(PickerRow.ProviderHeader(provider, filtered.size))
+                filtered.forEach { model ->
+                    rows.add(PickerRow.ModelEntry(provider, model, AutoModelRouter.capabilityTags(model)))
+                }
+            }
+        }
+        rows
+    }
+
+    val visibleModelCount = remember(pickerRows) {
+        pickerRows.count { it is PickerRow.ModelEntry }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -358,26 +418,112 @@ fun ModelSwitcherSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "切换接口与模型",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "切换接口与模型",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (totalModelCount > 0) {
+                        Text(
+                            text = if (visibleModelCount == totalModelCount) {
+                                "已加载全部 $totalModelCount 个模型（可上下滑动）"
+                            } else {
+                                "匹配 $visibleModelCount / 共 $totalModelCount 个模型"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 TextButton(onClick = { onDismiss(); onManageProviders() }) {
                     Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("管理 API")
                 }
             }
-            Spacer(Modifier.height(10.dp))
+
+            // Full Automatic Smart Router Card
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = if (autoRouteEnabled) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (autoRouteEnabled) {
+                            Modifier.border(
+                                1.5.dp,
+                                MaterialTheme.colorScheme.primary,
+                                RoundedCornerShape(16.dp)
+                            )
+                        } else Modifier
+                    )
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable {
+                        val next = !autoRouteEnabled
+                        onToggleAutoRoute(next)
+                        if (next) onDismiss()
+                    }
+                    .testTag("auto_route_card")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (autoRouteEnabled) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.surfaceContainerHighest
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = "全自动路由",
+                            tint = if (autoRouteEnabled) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "全自动智能路由 (Auto)",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "按聊天/截图/代码/ZIP/文档/视频自动挑模型，遇 404/429 自动切换备选",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2
+                        )
+                    }
+                    Switch(
+                        checked = autoRouteEnabled,
+                        onCheckedChange = { checked ->
+                            onToggleAutoRoute(checked)
+                            if (checked) onDismiss()
+                        },
+                        modifier = Modifier.testTag("auto_route_switch")
+                    )
+                }
+            }
 
             if (providers.isEmpty()) {
                 Surface(
@@ -408,84 +554,154 @@ fun ModelSwitcherSheet(
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.heightIn(max = 420.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("搜索模型名称或接口...", style = MaterialTheme.typography.bodySmall) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "清除搜索", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("model_search_input")
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(providers, key = { it.id }) { provider ->
-                        val models = (listOf(provider.defaultModel) + provider.availableModels)
-                            .filter { it.isNotBlank() }
-                            .distinct()
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .then(
-                                    if (provider.id == activeProviderId) {
-                                        Modifier.border(
-                                            1.dp,
-                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.6f),
-                                            RoundedCornerShape(16.dp)
-                                        )
-                                    } else Modifier
-                                )
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
+                    filters.forEach { label ->
+                        FilterChip(
+                            selected = selectedFilter == label,
+                            onClick = { selectedFilter = label },
+                            label = { Text(label, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                if (pickerRows.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 28.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "没有匹配的模型，试试切换筛选或清空搜索词",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        items(
+                            items = pickerRows,
+                            key = { row ->
+                                when (row) {
+                                    is PickerRow.ProviderHeader -> "hdr_${row.provider.id}"
+                                    is PickerRow.ModelEntry -> "mdl_${row.provider.id}_${row.model}"
+                                }
+                            }
+                        ) { row ->
+                            when (row) {
+                                is PickerRow.ProviderHeader -> {
+                                    Column(
                                         modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (provider.hasKeyOrLocal) StatusGreen
-                                                else MaterialTheme.colorScheme.tertiary
-                                            )
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = provider.name,
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer
+                                            .fillMaxWidth()
+                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f))
                                     ) {
-                                        Text(
-                                            text = provider.protocol.shortTag,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (row.provider.hasKeyOrLocal) StatusGreen
+                                                        else MaterialTheme.colorScheme.tertiary
+                                                    )
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = row.provider.name,
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "${row.provider.protocol.shortTag} · ${row.count} 个",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                     }
                                 }
-                                Spacer(Modifier.height(8.dp))
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                models.take(8).forEach { m ->
-                                    val selected = provider.id == activeProviderId && m == activeModel
+                                is PickerRow.ModelEntry -> {
+                                    val selected = !autoRouteEnabled &&
+                                        row.provider.id == activeProviderId &&
+                                        row.model == activeModel
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
+                                            .heightIn(min = 48.dp)
                                             .clickable {
-                                                onSelect(provider.id, m)
+                                                onSelect(row.provider.id, row.model)
                                                 onDismiss()
                                             }
-                                            .padding(horizontal = 8.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .background(
+                                                if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                                                else MaterialTheme.colorScheme.surfaceContainerHigh
+                                            )
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         Text(
-                                            text = m,
+                                            text = row.model,
                                             fontFamily = JetBrainsMono,
-                                            fontSize = 13.sp,
+                                            fontSize = 12.5.sp,
                                             color = if (selected) MaterialTheme.colorScheme.primary
                                             else MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
                                         )
+                                        row.tags.forEach { tag ->
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                            ) {
+                                                Text(
+                                                    text = tag,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
                                         if (selected) {
                                             Icon(
                                                 imageVector = Icons.Rounded.Check,
@@ -500,7 +716,7 @@ fun ModelSwitcherSheet(
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+
                 OutlinedButton(
                     onClick = { onDismiss(); onManageProviders() },
                     modifier = Modifier.fillMaxWidth()

@@ -1,0 +1,143 @@
+package com.example
+
+import com.example.data.model.ApiProtocol
+import com.example.data.model.AttachmentType
+import com.example.data.model.ChatAttachment
+import com.example.data.model.ProviderConfig
+import com.example.data.model.VideoProtocol
+import com.example.routing.AutoModelRouter
+import com.example.routing.RouteTaskType
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AutoModelRouterTest {
+
+    private val providers = listOf(
+        ProviderConfig(
+            id = "p_gemini",
+            name = "Gemini Relay",
+            protocol = ApiProtocol.GEMINI_NATIVE,
+            baseUrl = "https://generativelanguage.googleapis.com",
+            apiKey = "AIzaSy-test",
+            defaultModel = "deep-research-max-preview-04-2026",
+            availableModels = listOf(
+                "deep-research-max-preview-04-2026",
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+                "text-embedding-004",
+                "imagen-3.0-generate-002"
+            ),
+            videoProtocol = VideoProtocol.GEMINI_VEO,
+            videoModel = "veo-2.0-generate-001"
+        ),
+        ProviderConfig(
+            id = "p_deepseek",
+            name = "DeepSeek",
+            protocol = ApiProtocol.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.deepseek.com",
+            apiKey = "sk-ds-test",
+            defaultModel = "deepseek-chat",
+            availableModels = listOf("deepseek-chat", "deepseek-reasoner")
+        ),
+        ProviderConfig(
+            id = "p_claude",
+            name = "Claude Proxy",
+            protocol = ApiProtocol.ANTHROPIC_NATIVE,
+            baseUrl = "https://api.anthropic.com",
+            apiKey = "sk-ant-test",
+            defaultModel = "claude-3-7-sonnet-20250219",
+            availableModels = listOf("claude-3-7-sonnet-20250219", "claude-3-5-haiku-20241022")
+        ),
+        ProviderConfig(
+            id = "p_no_key",
+            name = "Unconfigured",
+            protocol = ApiProtocol.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.openai.com/v1",
+            apiKey = "",
+            defaultModel = "gpt-4o"
+        )
+    )
+
+    @Test
+    fun classifyIntentDetectsAllMajorScenarios() {
+        assertEquals(
+            RouteTaskType.GENERAL_CHAT,
+            AutoModelRouter.classifyIntent("你好，今天天气怎么样", emptyList())
+        )
+        assertEquals(
+            RouteTaskType.VISION,
+            AutoModelRouter.classifyIntent(
+                "看一下这张截图报什么错",
+                listOf(
+                    ChatAttachment("1", "screen.jpg", "image/jpeg", AttachmentType.IMAGE, 1024, "/tmp/a.jpg")
+                )
+            )
+        )
+        assertEquals(
+            RouteTaskType.CODING,
+            AutoModelRouter.classifyIntent(
+                "修复这个项目里的崩溃",
+                listOf(
+                    ChatAttachment("2", "app.zip", "application/zip", AttachmentType.ARCHIVE, 2048, "/tmp/a.zip")
+                )
+            )
+        )
+        assertEquals(
+            RouteTaskType.DOCUMENT,
+            AutoModelRouter.classifyIntent(
+                "总结这份合同重点",
+                listOf(
+                    ChatAttachment("3", "contract.pdf", "application/pdf", AttachmentType.DOCUMENT, 4096, "/tmp/c.pdf")
+                )
+            )
+        )
+        assertEquals(
+            RouteTaskType.DEEP_REASONING,
+            AutoModelRouter.classifyIntent("请用数学归纳法严谨证明这个不等式", emptyList())
+        )
+        assertEquals(
+            RouteTaskType.VIDEO_GEN,
+            AutoModelRouter.classifyIntent("帮我生成一段视频：夕阳下的海边", emptyList())
+        )
+    }
+
+    @Test
+    fun rankCandidatesAvoidsNonChatAndDeepResearchModels() {
+        val ranked = AutoModelRouter.rankCandidates(RouteTaskType.GENERAL_CHAT, providers)
+        assertTrue(ranked.isNotEmpty())
+        assertFalse(ranked.any { it.model.contains("deep-research") })
+        assertFalse(ranked.any { it.model.contains("embedding") })
+        assertFalse(ranked.any { it.model.contains("imagen") })
+        assertFalse(ranked.any { it.provider.id == "p_no_key" })
+        // Top pick for casual chat should be fast & stable (gemini-2.5-flash or deepseek-chat)
+        assertEquals("gemini-2.5-flash", ranked.first().model)
+        // Diversity: fallback candidates should cover multiple providers
+        assertTrue(ranked.map { it.provider.id }.distinct().size >= 3)
+    }
+
+    @Test
+    fun rankCandidatesSelectsSpecializedModelsPerTask() {
+        val visionTop = AutoModelRouter.rankCandidates(RouteTaskType.VISION, providers).first()
+        assertEquals("p_gemini", visionTop.provider.id)
+        assertTrue(AutoModelRouter.isVisionCapable(visionTop.model))
+
+        val codingTop = AutoModelRouter.rankCandidates(RouteTaskType.CODING, providers).first()
+        assertEquals("claude-3-7-sonnet-20250219", codingTop.model)
+
+        val reasonTop = AutoModelRouter.rankCandidates(RouteTaskType.DEEP_REASONING, providers).first()
+        assertEquals("deepseek-reasoner", reasonTop.model)
+
+        val videoTop = AutoModelRouter.rankCandidates(RouteTaskType.VIDEO_GEN, providers).first()
+        assertEquals("veo-2.0-generate-001", videoTop.model)
+    }
+
+    @Test
+    fun fallbackErrorDetectorMatchesTransientAnd404Errors() {
+        assertTrue(AutoModelRouter.isFallbackableError("接口地址或模型不存在 (404)"))
+        assertTrue(AutoModelRouter.isFallbackableError("请求过于频繁或余额不足 (429)"))
+        assertTrue(AutoModelRouter.isFallbackableError("服务商服务器异常 (503)"))
+        assertFalse(AutoModelRouter.isFallbackableError("API Key 无效或未授权 (401)"))
+    }
+}

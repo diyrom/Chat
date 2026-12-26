@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Visibility
@@ -523,6 +524,8 @@ private fun ProviderEditorSheet(
     var isFetchingModels by remember { mutableStateOf(false) }
     var isTesting by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var modelSearch by remember { mutableStateOf("") }
+    var showAllModelsList by remember { mutableStateOf(false) }
 
     fun buildDraft(): ProviderConfig = ProviderConfig(
         id = initial?.id.orEmpty(),
@@ -695,18 +698,98 @@ private fun ProviderEditorSheet(
             }
 
             if (availableModels.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    availableModels.take(18).forEach { model ->
-                        FilterChip(
-                            selected = defaultModel == model,
-                            onClick = { defaultModel = model },
-                            label = { Text(model, fontFamily = JetBrainsMono, fontSize = 11.5.sp) }
+                val filteredModels = remember(availableModels, modelSearch) {
+                    val q = modelSearch.trim().lowercase()
+                    if (q.isEmpty()) availableModels else availableModels.filter { it.lowercase().contains(q) }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "已拉取 ${availableModels.size} 个模型",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
                         )
+                        TextButton(onClick = { showAllModelsList = !showAllModelsList }) {
+                            Text(if (showAllModelsList) "收起列表" else "展开全部 ${availableModels.size} 个")
+                        }
+                    }
+                    if (showAllModelsList) {
+                        OutlinedTextField(
+                            value = modelSearch,
+                            onValueChange = { modelSearch = it },
+                            placeholder = { Text("输入关键词筛选模型...", style = MaterialTheme.typography.bodySmall) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
+                            items(filteredModels, key = { it }) { model ->
+                                val selected = defaultModel == model
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .clickable {
+                                            defaultModel = model
+                                            showAllModelsList = false
+                                        }
+                                        .background(
+                                            if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                            else MaterialTheme.colorScheme.surfaceContainerHigh
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = model,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 12.sp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Rounded.CheckCircle,
+                                            contentDescription = "已选中",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            availableModels.forEach { model ->
+                                FilterChip(
+                                    selected = defaultModel == model,
+                                    onClick = { defaultModel = model },
+                                    label = { Text(model, fontFamily = JetBrainsMono, fontSize = 11.5.sp) }
+                                )
+                            }
+                        }
                     }
                 }
             }

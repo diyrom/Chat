@@ -16,12 +16,23 @@ import com.example.data.model.AttachmentType
 import com.example.data.model.ChatAttachment
 import com.example.data.model.ProviderConfig
 import com.example.data.model.VideoTaskStatus
+import com.example.data.local.ChatCleanupAgent
+import com.example.data.local.CleanupPlan
+import com.example.data.local.RepackResult
+import com.example.data.local.StorageSummary
+import com.example.data.local.WorkspaceItem
+import com.example.data.local.WorkspaceItemKind
+import com.example.data.local.WorkspaceManager
+import com.example.data.model.formatFileSize
 import com.example.data.model.maskApiKey
 import com.example.data.remote.AiApiClient
 import com.example.data.remote.ConnectionTestResult
 import com.example.data.remote.StreamEvent
 import com.example.data.remote.VideoApiClient
 import com.example.data.repository.ChatRepository
+import com.example.routing.AutoModelRouter
+import com.example.routing.RouteCandidate
+import com.example.routing.RouteTaskType
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsManager
 import com.example.tts.TtsUiState
@@ -42,6 +53,7 @@ enum class AppScreen {
     CHAT,
     PROVIDERS,
     VIDEO_STUDIO,
+    WORKSPACE,
     SETTINGS
 }
 
@@ -67,6 +79,10 @@ data class MainUiState(
     val streamingText: String = "",
     val streamingReasoning: String = "",
     val preferences: AppPreferences = AppPreferences(),
+    val storageSummary: StorageSummary = StorageSummary(),
+    val pendingCleanupPlan: CleanupPlan? = null,
+    val pendingCleanupHint: String = "",
+    val messageZipExports: Map<String, RepackResult> = emptyMap(),
     val toastMessage: String? = null
 )
 
@@ -97,6 +113,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     init {
         observeState()
+        refreshStorageSummary()
     }
 
     private fun observeState() {
@@ -227,9 +244,24 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     fun selectProviderAndModel(providerId: String, model: String) {
         viewModelScope.launch {
+            repository.preferencesStore.setAutoRouteEnabled(false)
             repository.setActiveProvider(providerId)
             repository.updateProviderModel(providerId, model)
             _uiState.update { it.copy(activeModel = model) }
+        }
+    }
+
+    fun toggleAutoRoute(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setAutoRouteEnabled(enabled)
+            val readyCount = _uiState.value.providers.count { it.hasKeyOrLocal }
+            val msg = if (enabled) {
+                if (readyCount > 0) "已开启全自动智能路由（将从 $readyCount 个可用接口自动选型与故障回退）"
+                else "已开启全自动智能路由，请先添加至少一个 AI 接口"
+            } else {
+                "已切换为手动选择模型"
+            }
+            showToast(msg)
         }
     }
 
@@ -325,6 +357,88 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         if (prompt.isEmpty() && attachments.isEmpty()) return
         if (state.isStreaming) return
 
+        // Intercept natural-language cleanup requests safely with confirmation card
+        if (attachments.isEmpty()) {
+            val cleanupPlan = ChatCleanupAgent.detectCleanupIntent(prompt)
+            if (cleanupPlan != null) {
+                proposeCleanupPlan(cleanupPlan)
+                return
+            }
+        }
+
+        val readyProviders = state.providers.filter { it.hasKeyOrLocal }
+        val autoRouteOn = state.preferences.autoRouteEnabled
+
+        if (autoRouteOn) {
+            if (readyProviders.isEmpty()) {
+                showToast("请先添加并配置至少一个带 API Key 的接口")
+                navigateTo(AppScreen.PROVIDERS)
+                return
+            }
+            val detectedTask = AutoModelRouter.classifyIntent(
+                prompt = prompt,
+                attachments = attachments,
+                isVideoMode = state.composerMode == ComposerMode.VIDEO
+            )
+
+            // Route video requests automatically to any configured video-capable provider
+            if (detectedTask == RouteTaskType.VIDEO_GEN) {
+                val videoCandidates = AutoModelRouter.rankCandidates(
+                    taskType = RouteTaskType.VIDEO_GEN,
+                    providers = readyProviders,
+                    activeProviderId = state.activeProvider?.id
+                )
+                val targetVideoProvider = videoCandidates.firstOrNull()?.provider
+                    ?: state.activeProvider
+                    ?: readyProviders.first()
+                _uiState.update { it.copy(pendingAttachments = emptyList()) }
+                submitVideoFromChat(
+                    provider = targetVideoProvider,
+                    prompt = prompt,
+                    referenceImage = attachments.firstOrNull { it.type == AttachmentType.IMAGE }
+                )
+                return
+            }
+
+            val routingTask = if (detectedTask == RouteTaskType.IMAGE_GEN) {
+                showToast("当前版本暂未接入专用生图接口，已自动匹配对话模型帮你优化生图提示词")
+                RouteTaskType.GENERAL_CHAT
+            } else detectedTask
+
+            val candidates = AutoModelRouter.rankCandidates(
+                taskType = routingTask,
+                providers = readyProviders,
+                activeProviderId = state.activeProvider?.id
+            )
+            if (candidates.isEmpty()) {
+                showToast("未找到可用对话模型，请检查接口配置")
+                navigateTo(AppScreen.PROVIDERS)
+                return
+            }
+            val primary = candidates.first()
+            _uiState.update { it.copy(pendingAttachments = emptyList()) }
+
+            viewModelScope.launch {
+                val convId = ensureConversation(
+                    titleHint = prompt.ifEmpty { attachments.firstOrNull()?.name ?: "新对话" },
+                    providerId = primary.provider.id,
+                    modelName = primary.model
+                )
+                val userMsg = MessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = convId,
+                    role = "user",
+                    content = prompt,
+                    attachmentsJson = ChatAttachment.listToJson(attachments),
+                    timestamp = System.currentTimeMillis()
+                )
+                repository.upsertMessage(userMsg)
+                repository.touchConversation(convId, primary.provider.id, primary.model)
+                runAssistantStreamWithCandidates(convId, candidates, isAutoRoute = true)
+            }
+            return
+        }
+
         val provider = state.activeProvider
         if (provider == null) {
             showToast("请先添加并配置一个 AI 接口（OpenAI / Gemini / DeepSeek 等）")
@@ -366,18 +480,25 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             )
             repository.upsertMessage(userMsg)
             repository.touchConversation(convId, provider.id, activeModel)
-            runAssistantStream(convId, provider, activeModel)
+            runAssistantStreamWithCandidates(
+                conversationId = convId,
+                candidates = listOf(
+                    RouteCandidate(
+                        provider = provider,
+                        model = activeModel,
+                        score = 100,
+                        taskType = RouteTaskType.GENERAL_CHAT,
+                        reason = provider.name
+                    )
+                ),
+                isAutoRoute = false
+            )
         }
     }
 
     fun regenerateMessage(message: MessageEntity) {
         val state = _uiState.value
         if (state.isStreaming) return
-        val provider = state.activeProvider ?: run {
-            showToast("请先配置 AI 接口")
-            return
-        }
-        val activeModel = state.activeModel.ifBlank { provider.defaultModel }
         val convId = state.currentConversationId ?: return
 
         viewModelScope.launch {
@@ -385,7 +506,39 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 repository.deleteMessagesFrom(convId, message.timestamp)
             }
             delay(50)
-            runAssistantStream(convId, provider, activeModel)
+            if (state.preferences.autoRouteEnabled) {
+                val readyProviders = state.providers.filter { it.hasKeyOrLocal }
+                val lastUser = repository.getMessagesOnce(convId).lastOrNull { it.role == "user" }
+                val lastAttachments = ChatAttachment.listFromJson(lastUser?.attachmentsJson)
+                val task = AutoModelRouter.classifyIntent(
+                    prompt = lastUser?.content.orEmpty(),
+                    attachments = lastAttachments,
+                    isVideoMode = false
+                ).let { if (it == RouteTaskType.IMAGE_GEN || it == RouteTaskType.VIDEO_GEN) RouteTaskType.GENERAL_CHAT else it }
+                val candidates = AutoModelRouter.rankCandidates(task, readyProviders, state.activeProvider?.id)
+                if (candidates.isNotEmpty()) {
+                    runAssistantStreamWithCandidates(convId, candidates, isAutoRoute = true)
+                    return@launch
+                }
+            }
+            val provider = state.activeProvider ?: run {
+                showToast("请先配置 AI 接口")
+                return@launch
+            }
+            val activeModel = state.activeModel.ifBlank { provider.defaultModel }
+            runAssistantStreamWithCandidates(
+                conversationId = convId,
+                candidates = listOf(
+                    RouteCandidate(
+                        provider = provider,
+                        model = activeModel,
+                        score = 100,
+                        taskType = RouteTaskType.GENERAL_CHAT,
+                        reason = provider.name
+                    )
+                ),
+                isAutoRoute = false
+            )
         }
     }
 
@@ -414,21 +567,32 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         return created.id
     }
 
-    private suspend fun runAssistantStream(
+    private suspend fun runAssistantStreamWithCandidates(
         conversationId: String,
-        provider: ProviderConfig,
-        model: String
+        candidates: List<RouteCandidate>,
+        isAutoRoute: Boolean
     ) {
+        val primary = candidates.firstOrNull() ?: return
         val history = repository.getMessagesOnce(conversationId)
         val assistantMsgId = UUID.randomUUID().toString()
         val startTime = System.currentTimeMillis()
+
+        fun formatModelLabel(candidate: RouteCandidate, fallbackIndex: Int): String {
+            return if (!isAutoRoute) {
+                candidate.model
+            } else if (fallbackIndex == 0) {
+                "自动·${candidate.taskType.badge} → ${candidate.model}"
+            } else {
+                "回退·${candidate.taskType.badge} → ${candidate.model}"
+            }
+        }
 
         val placeholder = MessageEntity(
             id = assistantMsgId,
             conversationId = conversationId,
             role = "assistant",
             content = "",
-            modelUsed = model,
+            modelUsed = formatModelLabel(primary, 0),
             timestamp = startTime
         )
         repository.upsertMessage(placeholder)
@@ -449,60 +613,96 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             var lastDbFlush = 0L
             var tokenHint = ""
             var errorMsg: String? = null
+            var activeCandidate = primary
+            var activeLabel = formatModelLabel(primary, 0)
+            val fallbackErrors = mutableListOf<String>()
+            var cancelled = false
 
             try {
                 val prefs = repository.preferencesStore.preferencesFlow.first()
-                AiApiClient.streamChat(
-                    provider = provider,
-                    model = model,
-                    history = history,
-                    systemPrompt = prefs.globalSystemPrompt,
-                    streamEnabled = prefs.streamingEnabled
-                ).collect { event ->
-                    when (event) {
-                        is StreamEvent.Reasoning -> {
-                            explicitReasoningBuilder.append(event.text)
-                            _uiState.update {
-                                it.copy(streamingReasoning = explicitReasoningBuilder.toString())
-                            }
-                        }
-                        is StreamEvent.Delta -> {
-                            rawContentBuilder.append(event.text)
-                            val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
-                            val combinedReasoning = buildString {
-                                if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
-                                if (parsedReasoning.isNotEmpty()) {
-                                    if (isNotEmpty()) append("\n")
-                                    append(parsedReasoning)
+                for ((index, candidate) in candidates.withIndex()) {
+                    activeCandidate = candidate
+                    activeLabel = formatModelLabel(candidate, index)
+                    rawContentBuilder.clear()
+                    explicitReasoningBuilder.clear()
+                    errorMsg = null
+                    tokenHint = ""
+
+                    repository.updateMessage(
+                        placeholder.copy(modelUsed = activeLabel)
+                    )
+                    _uiState.update {
+                        it.copy(streamingText = "", streamingReasoning = "")
+                    }
+
+                    AiApiClient.streamChat(
+                        provider = candidate.provider,
+                        model = candidate.model,
+                        history = history,
+                        systemPrompt = prefs.globalSystemPrompt,
+                        streamEnabled = prefs.streamingEnabled
+                    ).collect { event ->
+                        when (event) {
+                            is StreamEvent.Reasoning -> {
+                                explicitReasoningBuilder.append(event.text)
+                                _uiState.update {
+                                    it.copy(streamingReasoning = explicitReasoningBuilder.toString())
                                 }
                             }
-                            _uiState.update {
-                                it.copy(
-                                    streamingText = parsedContent,
-                                    streamingReasoning = combinedReasoning
-                                )
-                            }
-                            val now = System.currentTimeMillis()
-                            if (now - lastDbFlush > 450L) {
-                                lastDbFlush = now
-                                repository.updateMessage(
-                                    placeholder.copy(
-                                        content = parsedContent,
-                                        reasoningContent = combinedReasoning
+                            is StreamEvent.Delta -> {
+                                rawContentBuilder.append(event.text)
+                                val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
+                                val combinedReasoning = buildString {
+                                    if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
+                                    if (parsedReasoning.isNotEmpty()) {
+                                        if (isNotEmpty()) append("\n")
+                                        append(parsedReasoning)
+                                    }
+                                }
+                                _uiState.update {
+                                    it.copy(
+                                        streamingText = parsedContent,
+                                        streamingReasoning = combinedReasoning
                                     )
-                                )
+                                }
+                                val now = System.currentTimeMillis()
+                                if (now - lastDbFlush > 450L) {
+                                    lastDbFlush = now
+                                    repository.updateMessage(
+                                        placeholder.copy(
+                                            modelUsed = activeLabel,
+                                            content = parsedContent,
+                                            reasoningContent = combinedReasoning
+                                        )
+                                    )
+                                }
+                            }
+                            is StreamEvent.Done -> {
+                                tokenHint = event.tokenHint
+                            }
+                            is StreamEvent.Error -> {
+                                errorMsg = event.message
                             }
                         }
-                        is StreamEvent.Done -> {
-                            tokenHint = event.tokenHint
-                        }
-                        is StreamEvent.Error -> {
-                            errorMsg = event.message
-                        }
+                    }
+
+                    val currentError = errorMsg
+                    val hasOutput = rawContentBuilder.isNotEmpty() || explicitReasoningBuilder.isNotEmpty()
+                    val canRetryNext = isAutoRoute &&
+                        !hasOutput &&
+                        currentError != null &&
+                        AutoModelRouter.isFallbackableError(currentError) &&
+                        index < candidates.lastIndex
+
+                    if (canRetryNext) {
+                        fallbackErrors.add("${candidate.model} (${currentError.take(28)})")
+                        continue
+                    } else {
+                        break
                     }
                 }
             } catch (_: CancellationException) {
-                // User tapped Stop — keep partial output cleanly
+                cancelled = true
             } finally {
                 val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
                 val combinedReasoning = buildString {
@@ -513,14 +713,19 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 val finalContent = when {
+                    errorMsg != null && parsedContent.isBlank() && fallbackErrors.isNotEmpty() -> {
+                        val triedSummary = fallbackErrors.joinToString(" → ")
+                        "自动路由已尝试 ${fallbackErrors.size + 1} 个模型均失败：\n$triedSummary\n最后错误：$errorMsg"
+                    }
                     errorMsg != null && parsedContent.isBlank() -> errorMsg!!
                     errorMsg != null -> "$parsedContent\n\n> 请求中断：$errorMsg"
-                    parsedContent.isBlank() -> "（已停止生成）"
+                    parsedContent.isBlank() -> if (cancelled) "（已停止生成）" else "（未收到内容）"
                     else -> parsedContent
                 }
                 val latency = System.currentTimeMillis() - startTime
                 repository.updateMessage(
                     placeholder.copy(
+                        modelUsed = activeLabel,
                         content = finalContent,
                         reasoningContent = combinedReasoning,
                         latencyMs = latency,
@@ -528,7 +733,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         isError = errorMsg != null && parsedContent.isBlank()
                     )
                 )
-                repository.touchConversation(conversationId, provider.id, model)
+                repository.touchConversation(conversationId, activeCandidate.provider.id, activeCandidate.model)
                 _uiState.update {
                     it.copy(
                         isStreaming = false,
@@ -538,6 +743,29 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 streamingJob = null
+
+                // Auto-detect AI file patches (<<<FILE:...>>>) and repack into a fresh ZIP
+                val patches = WorkspaceManager.parseFilePatches(parsedContent)
+                if (patches.isNotEmpty() && errorMsg == null) {
+                    val lastArchive = history.asReversed()
+                        .flatMap { ChatAttachment.listFromJson(it.attachmentsJson) }
+                        .firstOrNull { it.type == AttachmentType.ARCHIVE }
+                    val projectName = lastArchive?.name?.substringBeforeLast('.') ?: "omnichat_code"
+                    val repack = WorkspaceManager.applyPatchesAndRepack(
+                        context = getApplication(),
+                        projectDirPath = lastArchive?.workspaceDirPath?.takeIf(String::isNotBlank),
+                        projectId = lastArchive?.language.orEmpty(),
+                        projectName = projectName,
+                        patches = patches
+                    )
+                    repack.onSuccess { res ->
+                        _uiState.update { st ->
+                            st.copy(messageZipExports = st.messageZipExports + (assistantMsgId to res))
+                        }
+                        refreshStorageSummary()
+                        showToast("已自动打包修复版 ZIP：${res.zipFileName}")
+                    }
+                }
 
                 // Auto-read finished assistant message when enabled
                 val prefsAfter = _uiState.value.preferences
@@ -874,6 +1102,139 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 keyHint = maskApiKey(active.apiKey)
             )
             showToast("已复用「${active.name}」的接口地址与 Key")
+        }
+    }
+
+    // Workspace & Storage Management
+    fun refreshStorageSummary() {
+        viewModelScope.launch {
+            val summary = WorkspaceManager.inspectStorage(getApplication())
+            _uiState.update { it.copy(storageSummary = summary) }
+        }
+    }
+
+    fun deleteWorkspaceItem(item: WorkspaceItem) {
+        viewModelScope.launch {
+            val freed = WorkspaceManager.deleteItem(item.path)
+            refreshStorageSummary()
+            showToast("已删除「${item.name}」，释放 ${formatFileSize(freed)}")
+        }
+    }
+
+    fun clearWorkspaceCategory(kind: WorkspaceItemKind) {
+        viewModelScope.launch {
+            val freed = WorkspaceManager.clearCategory(getApplication(), kind)
+            refreshStorageSummary()
+            showToast("已清空「${kind.label}」，释放 ${formatFileSize(freed)}")
+        }
+    }
+
+    fun pruneKeepLatestFiles(keepCount: Int) {
+        viewModelScope.launch {
+            val (count, freed) = WorkspaceManager.pruneKeepLatest(
+                context = getApplication(),
+                keepLatestExports = keepCount,
+                keepLatestProjects = keepCount,
+                keepLatestAttachments = (keepCount * 2).coerceAtLeast(1),
+                clearTtsCache = true
+            )
+            refreshStorageSummary()
+            showToast("已清理 $count 个旧文件，释放 ${formatFileSize(freed)}")
+        }
+    }
+
+    fun keepLatestConversations(keepCount: Int) {
+        viewModelScope.launch {
+            val all = _uiState.value.conversations.sortedByDescending { it.updatedAt }
+            val toDelete = all.drop(keepCount.coerceAtLeast(0))
+            toDelete.forEach { repository.deleteConversation(it.id) }
+            if (_uiState.value.currentConversationId != null &&
+                toDelete.any { it.id == _uiState.value.currentConversationId }
+            ) {
+                startNewChat()
+            }
+            showToast("已清理 ${toDelete.size} 条旧对话，保留最近 $keepCount 条")
+        }
+    }
+
+    fun clearTtsCache() {
+        viewModelScope.launch {
+            val freed = WorkspaceManager.clearTtsCache(getApplication())
+            refreshStorageSummary()
+            showToast("已清空语音缓存，释放 ${formatFileSize(freed)}")
+        }
+    }
+
+    private fun proposeCleanupPlan(plan: CleanupPlan) {
+        viewModelScope.launch {
+            val summary = WorkspaceManager.inspectStorage(getApplication())
+            val oldExports = summary.exports.drop(plan.keepLatestExports).size
+            val oldProjects = summary.projects.drop(plan.keepLatestProjects).size
+            val oldAttachments = summary.attachments.drop(plan.keepLatestAttachments).size
+            val oldChats = _uiState.value.conversations
+                .sortedByDescending { it.updatedAt }
+                .drop(plan.keepLatestConversations).size
+
+            val hintParts = mutableListOf<String>()
+            if (plan.cleanFiles) {
+                hintParts.add("预计清理：${oldExports} 个旧 ZIP、${oldProjects} 个解压副本、${oldAttachments} 个旧附件及缓存")
+            }
+            if (plan.cleanConversations) {
+                hintParts.add("预计清理：${oldChats} 条旧对话")
+            }
+            _uiState.update {
+                it.copy(
+                    storageSummary = summary,
+                    pendingCleanupPlan = plan,
+                    pendingCleanupHint = hintParts.joinToString(" · ")
+                )
+            }
+        }
+    }
+
+    fun dismissCleanupPlan() {
+        _uiState.update { it.copy(pendingCleanupPlan = null, pendingCleanupHint = "") }
+    }
+
+    fun confirmCleanupPlan() {
+        val plan = _uiState.value.pendingCleanupPlan ?: return
+        _uiState.update { it.copy(pendingCleanupPlan = null, pendingCleanupHint = "") }
+        viewModelScope.launch {
+            var deletedItems = 0
+            var freedBytes = 0L
+            if (plan.cleanFiles) {
+                val (c, f) = WorkspaceManager.pruneKeepLatest(
+                    context = getApplication(),
+                    keepLatestExports = plan.keepLatestExports,
+                    keepLatestProjects = plan.keepLatestProjects,
+                    keepLatestAttachments = plan.keepLatestAttachments,
+                    clearTtsCache = plan.cleanTtsCache
+                )
+                deletedItems += c
+                freedBytes += f
+            }
+            var deletedChats = 0
+            if (plan.cleanConversations) {
+                val sorted = _uiState.value.conversations.sortedByDescending { it.updatedAt }
+                val toDelete = sorted.drop(plan.keepLatestConversations.coerceAtLeast(0))
+                toDelete.forEach { repository.deleteConversation(it.id) }
+                deletedChats = toDelete.size
+                if (_uiState.value.currentConversationId != null &&
+                    toDelete.any { it.id == _uiState.value.currentConversationId }
+                ) {
+                    startNewChat()
+                }
+            }
+            refreshStorageSummary()
+            val summaryMsg = buildString {
+                append("清理完成！")
+                if (plan.cleanFiles) append("删除 $deletedItems 个旧文件（释放 ${formatFileSize(freedBytes)}）")
+                if (deletedChats > 0) {
+                    if (plan.cleanFiles) append("，")
+                    append("删除 $deletedChats 条旧对话")
+                }
+            }
+            showToast(summaryMsg)
         }
     }
 

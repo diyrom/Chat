@@ -61,7 +61,10 @@ object AttachmentHelper {
             val displayName = queryFileName(context, uri) ?: "attachment_${System.currentTimeMillis()}"
             val mimeType = resolver.getType(uri) ?: guessMimeFromName(displayName)
             val ext = displayName.substringAfterLast('.', "").lowercase()
-            val detectedType = forceType ?: when {
+            val detectedType = when {
+                ext == "zip" || mimeType == "application/zip" || mimeType == "application/x-zip-compressed" ->
+                    AttachmentType.ARCHIVE
+                forceType != null -> forceType
                 mimeType.startsWith("image/") -> AttachmentType.IMAGE
                 isCodeFile(displayName) -> AttachmentType.CODE
                 else -> AttachmentType.DOCUMENT
@@ -82,6 +85,41 @@ object AttachmentHelper {
                         type = AttachmentType.IMAGE,
                         sizeBytes = bytes.size.toLong(),
                         localPath = outFile.absolutePath
+                    )
+                }
+
+                AttachmentType.ARCHIVE -> {
+                    val rawBytes = resolver.openInputStream(uri)?.use { input ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            total += read
+                            if (total > 25 * 1024 * 1024L) {
+                                error("ZIP 文件超过 25 MB 限制")
+                            }
+                            out.write(buf, 0, read)
+                        }
+                        out.toByteArray()
+                    } ?: error("无法读取 ZIP 文件")
+                    FileOutputStream(outFile).use { it.write(rawBytes) }
+
+                    val extract = WorkspaceManager.extractZipToWorkspace(context, outFile, displayName)
+                        .getOrElse { throw it }
+
+                    ChatAttachment(
+                        id = id,
+                        name = displayName,
+                        mimeType = "application/zip",
+                        type = AttachmentType.ARCHIVE,
+                        sizeBytes = rawBytes.size.toLong(),
+                        localPath = outFile.absolutePath,
+                        language = extract.projectId,
+                        lineCount = extract.fileCount,
+                        textContent = extract.summaryForAi,
+                        workspaceDirPath = extract.projectDirPath
                     )
                 }
 
