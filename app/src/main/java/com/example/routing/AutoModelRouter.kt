@@ -200,7 +200,9 @@ object AutoModelRouter {
     fun rankCandidates(
         taskType: RouteTaskType,
         providers: List<ProviderConfig>,
-        activeProviderId: String? = null
+        activeProviderId: String? = null,
+        healthRecords: Map<String, ModelHealthRecord> = emptyMap(),
+        nowMs: Long = System.currentTimeMillis()
     ): List<RouteCandidate> {
         val readyProviders = providers.filter { it.hasKeyOrLocal }
         if (readyProviders.isEmpty()) return emptyList()
@@ -243,7 +245,9 @@ object AutoModelRouter {
             return found.sortedByDescending { it.score }
         }
 
-        val candidates = mutableListOf<RouteCandidate>()
+        val healthyCandidates = mutableListOf<RouteCandidate>()
+        val recheckCandidates = mutableListOf<RouteCandidate>()
+
         readyProviders.forEach { provider ->
             val allModels = (listOf(provider.defaultModel) + provider.availableModels)
                 .map { it.trim() }
@@ -254,23 +258,37 @@ object AutoModelRouter {
             val pool = if (chatModels.isNotEmpty()) chatModels else allModels
 
             pool.forEach { model ->
+                val health = healthRecords[ModelHealthManager.makeKey(provider.id, model)]
+                val status = health?.status(nowMs) ?: ModelHealthStatus.HEALTHY
+                // Skip models currently frozen in cooldown or 小黑屋
+                if (status == ModelHealthStatus.COOLDOWN || status == ModelHealthStatus.QUARANTINED) {
+                    return@forEach
+                }
+
                 var score = scoreChatModel(taskType, model)
                 if (model == provider.defaultModel && !isNonChatModel(model)) score += 2
                 if (provider.id == activeProviderId) score += 2
-                candidates.add(
-                    RouteCandidate(
-                        provider = provider,
-                        model = model,
-                        score = score,
-                        taskType = taskType,
-                        reason = buildReason(taskType, provider.name, model)
-                    )
+                val candidate = RouteCandidate(
+                    provider = provider,
+                    model = model,
+                    score = score,
+                    taskType = taskType,
+                    reason = buildReason(taskType, provider.name, model)
                 )
+                if (status == ModelHealthStatus.DUE_RECHECK) {
+                    recheckCandidates.add(candidate.copy(score = score - 15))
+                } else {
+                    healthyCandidates.add(candidate)
+                }
             }
         }
 
-        val sorted = candidates.sortedByDescending { it.score }
-        return diversifyTopCandidates(sorted, maxCount = 4)
+        val combined = if (healthyCandidates.isNotEmpty()) {
+            healthyCandidates.sortedByDescending { it.score } + recheckCandidates.sortedByDescending { it.score }
+        } else {
+            recheckCandidates.sortedByDescending { it.score }
+        }
+        return diversifyTopCandidates(combined, maxCount = 5)
     }
 
     /**

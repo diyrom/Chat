@@ -48,7 +48,12 @@ object UrlResolver {
         return "${geminiBase(baseUrl)}/v1beta/models/$cleanModel:$action"
     }
 
-    fun geminiModelsUrl(baseUrl: String): String = "${geminiBase(baseUrl)}/v1beta/models"
+    fun geminiModelsUrl(baseUrl: String, pageToken: String = ""): String {
+        val base = "${geminiBase(baseUrl)}/v1beta/models?pageSize=1000"
+        return if (pageToken.isNotBlank()) {
+            "$base&pageToken=${java.net.URLEncoder.encode(pageToken, "UTF-8")}"
+        } else base
+    }
 
     fun anthropicMessagesUrl(baseUrl: String): String {
         val clean = baseUrl.trim().trimEnd('/')

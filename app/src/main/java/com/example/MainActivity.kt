@@ -71,6 +71,11 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onDeleteConversation = viewModel::deleteConversation,
                         onSelectProviderModel = viewModel::selectProviderAndModel,
                         onToggleAutoRoute = viewModel::toggleAutoRoute,
+                        onRecheckHoursChange = viewModel::updateRecheckHours,
+                        onRecheckAllHealth = viewModel::recheckAllHealthModels,
+                        onRecheckSingleHealth = viewModel::recheckSingleHealthModel,
+                        onReleaseSingleHealth = viewModel::releaseHealthModel,
+                        onReleaseAllHealth = viewModel::releaseAllHealthModels,
                         onComposerModeChange = viewModel::setComposerMode,
                         onImportAttachment = viewModel::importAttachment,
                         onAddPastedCode = viewModel::addPastedCode,
@@ -83,7 +88,8 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onSpeakMessage = viewModel::speakMessage,
                         onStopSpeaking = viewModel::stopSpeaking,
                         onConfirmCleanup = viewModel::confirmCleanupPlan,
-                        onDismissCleanup = viewModel::dismissCleanupPlan
+                        onDismissCleanup = viewModel::dismissCleanupPlan,
+                        onShowToast = viewModel::showToast
                     )
 
                     AppScreen.PROVIDERS -> ProvidersScreen(

@@ -137,6 +137,20 @@ import com.example.ui.components.CleanupConfirmCard
 import com.example.ui.components.ZipExportCard
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.StatusAmber
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.speech.RecognizerIntent
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import com.example.routing.ModelHealthRecord
+import com.example.speech.VoiceInputController
+import com.example.speech.VoiceInputState
+import com.example.speech.VoiceLanguageMode
+import com.example.ui.components.ModelHealthSheet
 import com.example.ui.theme.StatusGreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -155,6 +169,11 @@ fun ChatScreen(
     onDeleteConversation: (String) -> Unit,
     onSelectProviderModel: (String, String) -> Unit,
     onToggleAutoRoute: (Boolean) -> Unit,
+    onRecheckHoursChange: (Int) -> Unit,
+    onRecheckAllHealth: () -> Unit,
+    onRecheckSingleHealth: (ModelHealthRecord) -> Unit,
+    onReleaseSingleHealth: (String) -> Unit,
+    onReleaseAllHealth: () -> Unit,
     onComposerModeChange: (ComposerMode) -> Unit,
     onImportAttachment: (Uri, AttachmentType?) -> Unit,
     onAddPastedCode: (String, String, String) -> Unit,
@@ -167,18 +186,94 @@ fun ChatScreen(
     onSpeakMessage: (String, String) -> Unit,
     onStopSpeaking: () -> Unit,
     onConfirmCleanup: () -> Unit,
-    onDismissCleanup: () -> Unit
+    onDismissCleanup: () -> Unit,
+    onShowToast: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var inputText by remember { mutableStateOf("") }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showPasteCodeDialog by remember { mutableStateOf(false) }
     var showModelSwitcher by remember { mutableStateOf(false) }
+    var showHealthSheet by remember { mutableStateOf(false) }
     var previewAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     var activeVideoPlayer by remember { mutableStateOf<VideoTaskEntity?>(null) }
     var renameTarget by remember { mutableStateOf<ConversationEntity?>(null) }
     var searchQuery by remember { mutableStateOf("") }
+
+    fun appendRecognizedText(recognized: String) {
+        val clean = recognized.trim()
+        if (clean.isEmpty()) return
+        inputText = when {
+            inputText.isBlank() -> clean
+            inputText.last().isLetterOrDigit() && inputText.last().code < 128 && clean.first().code < 128 ->
+                "$inputText $clean"
+            else -> "$inputText$clean"
+        }
+    }
+
+    val voiceController = remember(context) {
+        VoiceInputController(
+            context = context,
+            onFinalResult = { spoken -> appendRecognizedText(spoken) }
+        )
+    }
+    var voiceState by remember { mutableStateOf(VoiceInputState()) }
+    LaunchedEffect(voiceController) {
+        voiceController.state.collect { voiceState = it }
+    }
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.release() }
+    }
+
+    val systemSpeechLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val best = matches?.firstOrNull().orEmpty()
+            if (best.isNotBlank()) appendRecognizedText(best)
+        }
+    }
+
+    fun startVoiceRecognition() {
+        if (voiceController.isAvailable()) {
+            voiceController.start(voiceState.languageMode)
+        } else {
+            runCatching {
+                systemSpeechLauncher.launch(VoiceInputController.buildRecognizerIntent(voiceState.languageMode))
+            }.onFailure {
+                onShowToast("当前设备未安装语音识别组件（如 Google 语音或系统语音输入）")
+            }
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startVoiceRecognition()
+        } else {
+            onShowToast("需要麦克风权限才能使用语音输入对话")
+        }
+    }
+
+    fun onMicClick() {
+        if (voiceState.isListening) {
+            voiceController.stop()
+            return
+        }
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            startVoiceRecognition()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -527,6 +622,27 @@ fun ChatScreen(
                     )
                 }
 
+                AnimatedVisibility(visible = voiceState.isListening || voiceState.errorMessage != null) {
+                    VoiceListeningBar(
+                        voiceState = voiceState,
+                        onLanguageChange = { mode -> voiceController.setLanguageMode(mode) },
+                        onOpenSystemFallback = {
+                            voiceController.clearError()
+                            runCatching {
+                                systemSpeechLauncher.launch(
+                                    VoiceInputController.buildRecognizerIntent(voiceState.languageMode)
+                                )
+                            }.onFailure {
+                                onShowToast("设备暂未提供系统语音弹窗")
+                            }
+                        },
+                        onStopOrDismiss = {
+                            if (voiceState.isListening) voiceController.stop()
+                            else voiceController.clearError()
+                        }
+                    )
+                }
+
                 // Multimodal Bottom Composer
                 ChatComposerBar(
                     text = inputText,
@@ -538,8 +654,12 @@ fun ChatScreen(
                     onRemoveAttachment = onRemoveAttachment,
                     onPreviewAttachment = { previewAttachment = it },
                     isStreaming = state.isStreaming,
+                    isListeningVoice = voiceState.isListening,
+                    voiceLanguageShort = voiceState.languageMode.shortLabel,
                     onAttachClick = { showAttachSheet = true },
+                    onMicClick = { onMicClick() },
                     onSendClick = {
+                        if (voiceState.isListening) voiceController.stop()
                         val toSend = inputText
                         inputText = ""
                         onSendMessage(toSend)
@@ -589,10 +709,28 @@ fun ChatScreen(
             activeProviderId = state.activeProvider?.id,
             activeModel = state.activeModel,
             autoRouteEnabled = state.preferences.autoRouteEnabled,
+            healthRecords = state.healthRecords,
+            onOpenHealthManager = { showHealthSheet = true },
             onToggleAutoRoute = onToggleAutoRoute,
             onSelect = onSelectProviderModel,
             onManageProviders = { onNavigate(AppScreen.PROVIDERS) },
             onDismiss = { showModelSwitcher = false }
+        )
+    }
+
+    if (showHealthSheet) {
+        ModelHealthSheet(
+            providers = state.providers,
+            healthRecords = state.healthRecords,
+            recheckHours = state.preferences.modelRecheckHours,
+            isProbing = state.isProbingHealth,
+            probeProgressText = state.healthProbeProgress,
+            onRecheckHoursChange = onRecheckHoursChange,
+            onRecheckAllDue = onRecheckAllHealth,
+            onRecheckSingle = onRecheckSingleHealth,
+            onReleaseSingle = onReleaseSingleHealth,
+            onReleaseAll = onReleaseAllHealth,
+            onDismiss = { showHealthSheet = false }
         )
     }
 
@@ -1301,6 +1439,89 @@ private fun StreamingPulseDots() {
 }
 
 @Composable
+private fun VoiceListeningBar(
+    voiceState: VoiceInputState,
+    onLanguageChange: (VoiceLanguageMode) -> Unit,
+    onOpenSystemFallback: () -> Unit,
+    onStopOrDismiss: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = if (voiceState.isListening) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+        } else {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
+        },
+        tonalElevation = 2.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (voiceState.isListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                    contentDescription = null,
+                    tint = if (voiceState.isListening) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = when {
+                        voiceState.partialText.isNotBlank() -> voiceState.partialText
+                        voiceState.isListening -> "正在聆听（${voiceState.languageMode.label}），请说话..."
+                        else -> voiceState.errorMessage.orEmpty()
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (voiceState.isListening) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onErrorContainer,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (voiceState.needsSystemFallback) {
+                    TextButton(onClick = onOpenSystemFallback) {
+                        Text("系统语音", fontSize = 12.sp)
+                    }
+                }
+                IconButton(onClick = onStopOrDismiss) {
+                    Icon(
+                        imageVector = if (voiceState.isListening) Icons.Rounded.StopCircle else Icons.Rounded.Close,
+                        contentDescription = if (voiceState.isListening) "结束录音" else "关闭提示",
+                        tint = if (voiceState.isListening) MaterialTheme.colorScheme.onPrimaryContainer
+                        else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+            if (voiceState.isListening) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VoiceLanguageMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = voiceState.languageMode == mode,
+                            onClick = { onLanguageChange(mode) },
+                            label = { Text(mode.label, fontSize = 11.sp) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChatComposerBar(
     text: String,
     onTextChange: (String) -> Unit,
@@ -1311,7 +1532,10 @@ private fun ChatComposerBar(
     onRemoveAttachment: (String) -> Unit,
     onPreviewAttachment: (ChatAttachment) -> Unit,
     isStreaming: Boolean,
+    isListeningVoice: Boolean,
+    voiceLanguageShort: String,
     onAttachClick: () -> Unit,
+    onMicClick: () -> Unit,
     onSendClick: () -> Unit,
     onStopClick: () -> Unit
 ) {
@@ -1441,7 +1665,7 @@ private fun ChatComposerBar(
                         Text(
                             text = if (composerMode == ComposerMode.VIDEO)
                                 "描述你想生成的视频画面（可附带参考图）..."
-                            else "输入消息、问题或附带文件代码...",
+                            else "输入消息，或点右侧麦克风语音输入...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                             maxLines = 1,
@@ -1460,6 +1684,30 @@ private fun ChatComposerBar(
                             .fillMaxWidth()
                             .testTag("composer_text_input")
                     )
+                }
+
+                IconButton(
+                    onClick = onMicClick,
+                    modifier = Modifier.testTag("composer_mic_button")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isListeningVoice) MaterialTheme.colorScheme.error.copy(alpha = 0.2f)
+                                else MaterialTheme.colorScheme.surfaceContainerHighest
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isListeningVoice) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                            contentDescription = "语音输入（$voiceLanguageShort）",
+                            tint = if (isListeningVoice) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
 
                 val canSend = text.isNotBlank() || attachments.isNotEmpty()

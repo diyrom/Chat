@@ -491,47 +491,136 @@ object AiApiClient {
         }
     }
 
+    private val probeClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
+    /**
+     * Lightweight 1-token check to verify whether a quarantined/cooled-down model is usable again.
+     */
+    suspend fun probeModel(provider: ProviderConfig, model: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!UrlResolver.isValidHttpUrl(provider.baseUrl)) {
+                error("API 地址格式无效")
+            }
+            val cleanModel = model.trim()
+            if (cleanModel.isEmpty()) error("模型 ID 为空")
+
+            val req = when (provider.protocol) {
+                ApiProtocol.OPENAI_COMPATIBLE -> {
+                    val body = JSONObject().apply {
+                        put("model", cleanModel)
+                        put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
+                        put("max_tokens", 1)
+                        put("stream", false)
+                    }
+                    Request.Builder()
+                        .url(UrlResolver.openAiChatUrl(provider.baseUrl))
+                        .header("Content-Type", "application/json")
+                        .apply {
+                            if (provider.apiKey.isNotBlank()) {
+                                header("Authorization", "Bearer ${provider.apiKey.trim()}")
+                            }
+                        }
+                        .post(body.toString().toRequestBody(JSON_MEDIA))
+                        .build()
+                }
+                ApiProtocol.GEMINI_NATIVE -> {
+                    val body = JSONObject().apply {
+                        put(
+                            "contents",
+                            JSONArray().put(
+                                JSONObject().put("role", "user").put(
+                                    "parts",
+                                    JSONArray().put(JSONObject().put("text", "hi"))
+                                )
+                            )
+                        )
+                        put("generationConfig", JSONObject().put("maxOutputTokens", 1))
+                    }
+                    Request.Builder()
+                        .url(UrlResolver.geminiChatUrl(provider.baseUrl, cleanModel, stream = false))
+                        .header("Content-Type", "application/json")
+                        .header("x-goog-api-key", provider.apiKey.trim())
+                        .post(body.toString().toRequestBody(JSON_MEDIA))
+                        .build()
+                }
+                ApiProtocol.ANTHROPIC_NATIVE -> {
+                    val body = JSONObject().apply {
+                        put("model", cleanModel)
+                        put("max_tokens", 1)
+                        put("stream", false)
+                        put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
+                    }
+                    Request.Builder()
+                        .url(UrlResolver.anthropicMessagesUrl(provider.baseUrl))
+                        .header("Content-Type", "application/json")
+                        .header("x-api-key", provider.apiKey.trim())
+                        .header("anthropic-version", "2023-06-01")
+                        .post(body.toString().toRequestBody(JSON_MEDIA))
+                        .build()
+                }
+            }
+
+            probeClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val raw = resp.body?.string().orEmpty()
+                    error(formatHttpError(resp.code, raw))
+                }
+            }
+        }
+    }
+
     suspend fun fetchModels(provider: ProviderConfig): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
             if (!UrlResolver.isValidHttpUrl(provider.baseUrl)) {
                 error("API 地址格式无效，请以 https:// 或 http:// 开头")
             }
-            val reqBuilder = Request.Builder().get()
+            val models = mutableListOf<String>()
             when (provider.protocol) {
+                ApiProtocol.GEMINI_NATIVE -> {
+                    var pageToken = ""
+                    var page = 0
+                    while (page < 10) {
+                        val req = Request.Builder()
+                            .get()
+                            .url(UrlResolver.geminiModelsUrl(provider.baseUrl, pageToken))
+                            .header("x-goog-api-key", provider.apiKey.trim())
+                            .build()
+                        httpClient.newCall(req).execute().use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            if (!resp.isSuccessful) error(formatHttpError(resp.code, raw))
+                            val json = JSONObject(raw)
+                            val arr = json.optJSONArray("models")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val name = arr.optJSONObject(i)?.optString("name").orEmpty()
+                                    val clean = name.removePrefix("models/")
+                                    if (clean.isNotBlank()) models.add(clean)
+                                }
+                            }
+                            pageToken = json.optString("nextPageToken").orEmpty()
+                        }
+                        if (pageToken.isBlank()) break
+                        page++
+                    }
+                }
                 ApiProtocol.OPENAI_COMPATIBLE -> {
-                    reqBuilder.url(UrlResolver.openAiModelsUrl(provider.baseUrl))
+                    val reqBuilder = Request.Builder()
+                        .get()
+                        .url(UrlResolver.openAiModelsUrl(provider.baseUrl))
                     if (provider.apiKey.isNotBlank()) {
                         reqBuilder.header("Authorization", "Bearer ${provider.apiKey.trim()}")
                     }
-                }
-                ApiProtocol.GEMINI_NATIVE -> {
-                    reqBuilder.url(UrlResolver.geminiModelsUrl(provider.baseUrl))
-                    reqBuilder.header("x-goog-api-key", provider.apiKey.trim())
-                }
-                ApiProtocol.ANTHROPIC_NATIVE -> {
-                    reqBuilder.url(UrlResolver.anthropicModelsUrl(provider.baseUrl))
-                    reqBuilder.header("x-api-key", provider.apiKey.trim())
-                    reqBuilder.header("anthropic-version", "2023-06-01")
-                }
-            }
-
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error(formatHttpError(resp.code, raw))
-                val json = JSONObject(raw)
-                val models = mutableListOf<String>()
-                when (provider.protocol) {
-                    ApiProtocol.GEMINI_NATIVE -> {
-                        val arr = json.optJSONArray("models")
-                        if (arr != null) {
-                            for (i in 0 until arr.length()) {
-                                val name = arr.optJSONObject(i)?.optString("name").orEmpty()
-                                val clean = name.removePrefix("models/")
-                                if (clean.isNotBlank()) models.add(clean)
-                            }
-                        }
-                    }
-                    else -> {
+                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) error(formatHttpError(resp.code, raw))
+                        val json = JSONObject(raw)
                         val arr = json.optJSONArray("data")
                         if (arr != null) {
                             for (i in 0 until arr.length()) {
@@ -541,8 +630,28 @@ object AiApiClient {
                         }
                     }
                 }
-                models.distinct().sorted()
+                ApiProtocol.ANTHROPIC_NATIVE -> {
+                    val req = Request.Builder()
+                        .get()
+                        .url(UrlResolver.anthropicModelsUrl(provider.baseUrl))
+                        .header("x-api-key", provider.apiKey.trim())
+                        .header("anthropic-version", "2023-06-01")
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) error(formatHttpError(resp.code, raw))
+                        val json = JSONObject(raw)
+                        val arr = json.optJSONArray("data")
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val id = arr.optJSONObject(i)?.optString("id").orEmpty()
+                                if (id.isNotBlank()) models.add(id)
+                            }
+                        }
+                    }
+                }
             }
+            models.distinct().sorted()
         }
     }
 

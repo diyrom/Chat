@@ -6,6 +6,8 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.tts.TtsEngineType
@@ -20,6 +22,8 @@ data class AppPreferences(
     val streamingEnabled: Boolean = true,
     val showReasoning: Boolean = true,
     val autoRouteEnabled: Boolean = false,
+    val modelRecheckHours: Int = 24,
+    val lastAutoRecheckAt: Long = 0L,
     val globalSystemPrompt: String = "你是一个专业、清晰、可靠的 AI 助手，擅长解答问题、编写和审查代码、分析文档与创意写作。请优先使用用户的提问语言回复，代码请给出规范且完整的实现。",
     val lastConversationId: String? = null,
     // Voice Readout (TTS) Preferences
@@ -40,6 +44,8 @@ class PreferencesStore(private val context: Context) {
     private val keyStreaming = booleanPreferencesKey("streaming_enabled")
     private val keyShowReasoning = booleanPreferencesKey("show_reasoning")
     private val keyAutoRoute = booleanPreferencesKey("auto_route_enabled")
+    private val keyRecheckHours = intPreferencesKey("model_recheck_hours")
+    private val keyLastAutoRecheckAt = longPreferencesKey("last_auto_recheck_at")
     private val keyGlobalSystemPrompt = stringPreferencesKey("global_system_prompt")
     private val keyLastConversationId = stringPreferencesKey("last_conversation_id")
 
@@ -62,6 +68,8 @@ class PreferencesStore(private val context: Context) {
             streamingEnabled = prefs[keyStreaming] ?: true,
             showReasoning = prefs[keyShowReasoning] ?: true,
             autoRouteEnabled = prefs[keyAutoRoute] ?: false,
+            modelRecheckHours = prefs[keyRecheckHours] ?: 24,
+            lastAutoRecheckAt = prefs[keyLastAutoRecheckAt] ?: 0L,
             globalSystemPrompt = prefs[keyGlobalSystemPrompt]
                 ?: "你是一个专业、清晰、可靠的 AI 助手，擅长解答问题、编写和审查代码、分析文档与创意写作。请优先使用用户的提问语言回复，代码请给出规范且完整的实现。",
             lastConversationId = prefs[keyLastConversationId],
@@ -94,6 +102,14 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setAutoRouteEnabled(enabled: Boolean) {
         context.dataStore.edit { it[keyAutoRoute] = enabled }
+    }
+
+    suspend fun setModelRecheckHours(hours: Int) {
+        context.dataStore.edit { it[keyRecheckHours] = hours }
+    }
+
+    suspend fun setLastAutoRecheckAt(timestamp: Long) {
+        context.dataStore.edit { it[keyLastAutoRecheckAt] = timestamp }
     }
 
     suspend fun setGlobalSystemPrompt(prompt: String) {

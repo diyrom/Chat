@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -65,7 +66,11 @@ import com.example.data.model.ChatAttachment
 import com.example.data.model.ProviderConfig
 import com.example.data.model.formatFileSize
 import com.example.routing.AutoModelRouter
+import com.example.routing.ModelHealthManager
+import com.example.routing.ModelHealthRecord
+import com.example.routing.ModelHealthStatus
 import com.example.ui.theme.JetBrainsMono
+import com.example.ui.theme.StatusAmber
 import com.example.ui.theme.StatusGreen
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -358,6 +363,8 @@ fun ModelSwitcherSheet(
     activeProviderId: String?,
     activeModel: String,
     autoRouteEnabled: Boolean,
+    healthRecords: Map<String, ModelHealthRecord> = emptyMap(),
+    onOpenHealthManager: () -> Unit = {},
     onToggleAutoRoute: (Boolean) -> Unit,
     onSelect: (providerId: String, model: String) -> Unit,
     onManageProviders: () -> Unit,
@@ -365,7 +372,15 @@ fun ModelSwitcherSheet(
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf("全部") }
+    var hideFrozen by remember { mutableStateOf(false) }
     val filters = listOf("全部", "对话", "视觉", "编程", "推理", "视频")
+    val nowMs = System.currentTimeMillis()
+    val frozenCount = remember(healthRecords, nowMs) {
+        healthRecords.values.count {
+            val st = it.status(nowMs)
+            st == ModelHealthStatus.COOLDOWN || st == ModelHealthStatus.QUARANTINED
+        }
+    }
 
     val totalModelCount = remember(providers) {
         providers.sumOf { p ->
@@ -373,7 +388,7 @@ fun ModelSwitcherSheet(
         }
     }
 
-    val pickerRows = remember(providers, searchQuery, selectedFilter) {
+    val pickerRows = remember(providers, searchQuery, selectedFilter, hideFrozen, healthRecords, nowMs) {
         val q = searchQuery.trim().lowercase()
         val rows = mutableListOf<PickerRow>()
         providers.forEach { provider ->
@@ -387,6 +402,13 @@ fun ModelSwitcherSheet(
                     model.lowercase().contains(q) ||
                     provider.name.lowercase().contains(q)
                 if (!matchesSearch) return@filter false
+                if (hideFrozen) {
+                    val rec = healthRecords[ModelHealthManager.makeKey(provider.id, model)]
+                    val st = rec?.status(nowMs) ?: ModelHealthStatus.HEALTHY
+                    if (st == ModelHealthStatus.COOLDOWN || st == ModelHealthStatus.QUARANTINED) {
+                        return@filter false
+                    }
+                }
                 when (selectedFilter) {
                     "对话" -> !AutoModelRouter.isNonChatModel(model)
                     "视觉" -> AutoModelRouter.isVisionCapable(model)
@@ -444,10 +466,20 @@ fun ModelSwitcherSheet(
                         )
                     }
                 }
+                TextButton(onClick = { onDismiss(); onOpenHealthManager() }) {
+                    Icon(
+                        Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = if (frozenCount > 0) StatusAmber else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(if (healthRecords.isNotEmpty()) "小黑屋(${healthRecords.size})" else "健康")
+                }
                 TextButton(onClick = { onDismiss(); onManageProviders() }) {
                     Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("管理 API")
+                    Spacer(Modifier.width(3.dp))
+                    Text("API")
                 }
             }
 
@@ -581,6 +613,13 @@ fun ModelSwitcherSheet(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (frozenCount > 0) {
+                        FilterChip(
+                            selected = hideFrozen,
+                            onClick = { hideFrozen = !hideFrozen },
+                            label = { Text(if (hideFrozen) "已隐藏冷冻($frozenCount)" else "隐藏冷冻($frozenCount)", fontSize = 12.sp) }
+                        )
+                    }
                     filters.forEach { label ->
                         FilterChip(
                             selected = selectedFilter == label,
@@ -663,6 +702,10 @@ fun ModelSwitcherSheet(
                                     val selected = !autoRouteEnabled &&
                                         row.provider.id == activeProviderId &&
                                         row.model == activeModel
+                                    val healthRec = healthRecords[ModelHealthManager.makeKey(row.provider.id, row.model)]
+                                    val healthStatus = healthRec?.status(nowMs) ?: ModelHealthStatus.HEALTHY
+                                    val isDimmed = healthStatus == ModelHealthStatus.COOLDOWN ||
+                                        healthStatus == ModelHealthStatus.QUARANTINED
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -683,12 +726,35 @@ fun ModelSwitcherSheet(
                                             text = row.model,
                                             fontFamily = JetBrainsMono,
                                             fontSize = 12.5.sp,
-                                            color = if (selected) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurface,
+                                            color = when {
+                                                selected -> MaterialTheme.colorScheme.primary
+                                                isDimmed -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                                                else -> MaterialTheme.colorScheme.onSurface
+                                            },
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
                                         )
+                                        if (healthRec != null && healthStatus != ModelHealthStatus.HEALTHY) {
+                                            val pillColor = when (healthStatus) {
+                                                ModelHealthStatus.QUARANTINED -> MaterialTheme.colorScheme.error
+                                                ModelHealthStatus.COOLDOWN -> StatusAmber
+                                                else -> MaterialTheme.colorScheme.primary
+                                            }
+                                            val pillText = if (healthStatus == ModelHealthStatus.DUE_RECHECK) "待复检"
+                                            else "${healthStatus.label}${ModelHealthManager.formatDurationCompact(healthRec.remainingMs(nowMs))}"
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = pillColor.copy(alpha = 0.16f)
+                                            ) {
+                                                Text(
+                                                    text = pillText,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                    color = pillColor,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
                                         row.tags.forEach { tag ->
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),

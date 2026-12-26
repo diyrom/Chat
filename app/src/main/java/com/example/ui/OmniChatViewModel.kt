@@ -31,6 +31,10 @@ import com.example.data.remote.StreamEvent
 import com.example.data.remote.VideoApiClient
 import com.example.data.repository.ChatRepository
 import com.example.routing.AutoModelRouter
+import com.example.routing.ModelHealthManager
+import com.example.routing.ModelHealthRecord
+import com.example.routing.ModelHealthStatus
+import com.example.routing.RecheckInterval
 import com.example.routing.RouteCandidate
 import com.example.routing.RouteTaskType
 import com.example.tts.TtsEngineType
@@ -83,12 +87,16 @@ data class MainUiState(
     val pendingCleanupPlan: CleanupPlan? = null,
     val pendingCleanupHint: String = "",
     val messageZipExports: Map<String, RepackResult> = emptyMap(),
+    val healthRecords: Map<String, ModelHealthRecord> = emptyMap(),
+    val isProbingHealth: Boolean = false,
+    val healthProbeProgress: String = "",
     val toastMessage: String? = null
 )
 
 class OmniChatViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
     private val keyVault = KeyVault(application)
+    private val healthManager = ModelHealthManager.createAndroid(application)
     private val repository = ChatRepository(
         providerDao = db.providerDao(),
         conversationDao = db.conversationDao(),
@@ -110,6 +118,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private var messagesJob: Job? = null
     private var streamingJob: Job? = null
     private val pollingJobs = mutableMapOf<String, Job>()
+    private var didAutoRecheckThisSession = false
 
     init {
         observeState()
@@ -117,6 +126,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun observeState() {
+        viewModelScope.launch {
+            healthManager.records.collectLatest { map ->
+                _uiState.update { it.copy(healthRecords = map) }
+            }
+        }
         viewModelScope.launch {
             repository.preferencesStore.preferencesFlow.collectLatest { prefs ->
                 _uiState.update { it.copy(preferences = prefs) }
@@ -142,6 +156,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         activeProvider = active,
                         activeModel = model
                     )
+                }
+                if (!didAutoRecheckThisSession && list.isNotEmpty()) {
+                    didAutoRecheckThisSession = true
+                    maybeRunAutoHealthRecheck(list)
                 }
             }
         }
@@ -280,7 +298,120 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     fun deleteProvider(id: String) {
         viewModelScope.launch {
             repository.deleteProvider(id)
+            healthManager.removeProviderRecords(id)
             showToast("已删除接口配置")
+        }
+    }
+
+    fun updateRecheckHours(hours: Int) {
+        viewModelScope.launch {
+            repository.preferencesStore.setModelRecheckHours(hours)
+            val label = RecheckInterval.fromHours(hours).label
+            showToast("已设置自动放风复检周期：$label")
+        }
+    }
+
+    fun releaseHealthModel(key: String) {
+        healthManager.releaseModel(key)
+        showToast("已将该模型释放出小黑屋")
+    }
+
+    fun releaseAllHealthModels() {
+        healthManager.releaseAll()
+        showToast("已释放全部冷冻与小黑屋模型")
+    }
+
+    fun recheckSingleHealthModel(record: ModelHealthRecord) {
+        if (_uiState.value.isProbingHealth) return
+        val provider = _uiState.value.providers.firstOrNull { it.id == record.providerId } ?: run {
+            healthManager.releaseModel(record.key)
+            showToast("对应接口已删除，已移除记录")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingHealth = true, healthProbeProgress = "复检中...") }
+            healthManager.markProbed(record.key)
+            val res = AiApiClient.probeModel(provider, record.model)
+            res.fold(
+                onSuccess = {
+                    healthManager.recordSuccess(provider.id, record.model)
+                    showToast("「${record.model}」已恢复正常，已放出小黑屋！")
+                },
+                onFailure = { err ->
+                    val updated = healthManager.recordFailure(
+                        provider.id,
+                        record.model,
+                        err.message ?: "复检失败"
+                    )
+                    val wait = updated?.let { ModelHealthManager.formatDurationCompact(it.remainingMs()) }.orEmpty()
+                    showToast("「${record.model}」仍不可用，已顺延冷冻 $wait")
+                }
+            )
+            _uiState.update { it.copy(isProbingHealth = false, healthProbeProgress = "") }
+        }
+    }
+
+    fun recheckAllHealthModels() {
+        if (_uiState.value.isProbingHealth) return
+        val targets = healthManager.records.value.values.toList()
+        if (targets.isEmpty()) {
+            showToast("当前没有需要复检的异常模型")
+            return
+        }
+        runHealthProbeBatch(targets.take(12), isAuto = false)
+    }
+
+    private fun maybeRunAutoHealthRecheck(providers: List<ProviderConfig>) {
+        if (providers.none { it.hasKeyOrLocal }) return
+        viewModelScope.launch {
+            val prefs = repository.preferencesStore.preferencesFlow.first()
+            val interval = RecheckInterval.fromHours(prefs.modelRecheckHours)
+            if (interval == RecheckInterval.MANUAL) return@launch
+            val now = System.currentTimeMillis()
+            val due = healthManager.getModelsDueForRecheck(
+                recheckIntervalMs = interval.durationMs,
+                nowMs = now,
+                maxBatch = 6
+            )
+            if (due.isEmpty()) return@launch
+            // Throttle background sweeps so we don't spam APIs on every screen reopen
+            val cooldownExpiredAny = due.any { it.cooldownUntil <= now }
+            if (!cooldownExpiredAny && (now - prefs.lastAutoRecheckAt) < interval.durationMs) return@launch
+            repository.preferencesStore.setLastAutoRecheckAt(now)
+            runHealthProbeBatch(due, isAuto = true)
+        }
+    }
+
+    private fun runHealthProbeBatch(targets: List<ModelHealthRecord>, isAuto: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingHealth = true, healthProbeProgress = "0/${targets.size}") }
+            val providersMap = _uiState.value.providers.associateBy { it.id }
+            var recovered = 0
+            var stillBad = 0
+            targets.forEachIndexed { idx, record ->
+                _uiState.update { it.copy(healthProbeProgress = "${idx + 1}/${targets.size}") }
+                val provider = providersMap[record.providerId]
+                if (provider == null || !provider.hasKeyOrLocal) {
+                    healthManager.releaseModel(record.key)
+                    return@forEachIndexed
+                }
+                healthManager.markProbed(record.key)
+                val res = AiApiClient.probeModel(provider, record.model)
+                res.fold(
+                    onSuccess = {
+                        healthManager.recordSuccess(provider.id, record.model)
+                        recovered++
+                    },
+                    onFailure = { err ->
+                        healthManager.recordFailure(provider.id, record.model, err.message ?: "自动复检失败")
+                        stillBad++
+                    }
+                )
+            }
+            _uiState.update { it.copy(isProbingHealth = false, healthProbeProgress = "") }
+            if (!isAuto || recovered > 0) {
+                showToast("复检完成：$recovered 个已恢复放出，$stillBad 个继续冷冻/关小黑屋")
+            }
         }
     }
 
@@ -408,11 +539,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val candidates = AutoModelRouter.rankCandidates(
                 taskType = routingTask,
                 providers = readyProviders,
-                activeProviderId = state.activeProvider?.id
+                activeProviderId = state.activeProvider?.id,
+                healthRecords = state.healthRecords
             )
             if (candidates.isEmpty()) {
-                showToast("未找到可用对话模型，请检查接口配置")
-                navigateTo(AppScreen.PROVIDERS)
+                showToast("可用模型均在冷冻/小黑屋中，请打开「模型健康」复检或释放")
                 return
             }
             val primary = candidates.first()
@@ -515,7 +646,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     attachments = lastAttachments,
                     isVideoMode = false
                 ).let { if (it == RouteTaskType.IMAGE_GEN || it == RouteTaskType.VIDEO_GEN) RouteTaskType.GENERAL_CHAT else it }
-                val candidates = AutoModelRouter.rankCandidates(task, readyProviders, state.activeProvider?.id)
+                val candidates = AutoModelRouter.rankCandidates(
+                    taskType = task,
+                    providers = readyProviders,
+                    activeProviderId = state.activeProvider?.id,
+                    healthRecords = state.healthRecords
+                )
                 if (candidates.isNotEmpty()) {
                     runAssistantStreamWithCandidates(convId, candidates, isAutoRoute = true)
                     return@launch
@@ -688,6 +824,14 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
                     val currentError = errorMsg
                     val hasOutput = rawContentBuilder.isNotEmpty() || explicitReasoningBuilder.isNotEmpty()
+
+                    // Update persistent model health cooldown / 小黑屋 tracker
+                    if (currentError == null && hasOutput) {
+                        healthManager.recordSuccess(candidate.provider.id, candidate.model)
+                    } else if (currentError != null && !hasOutput) {
+                        healthManager.recordFailure(candidate.provider.id, candidate.model, currentError)
+                    }
+
                     val canRetryNext = isAutoRoute &&
                         !hasOutput &&
                         currentError != null &&
@@ -695,7 +839,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         index < candidates.lastIndex
 
                     if (canRetryNext) {
-                        fallbackErrors.add("${candidate.model} (${currentError.take(28)})")
+                        val rec = healthManager.getRecord(candidate.provider.id, candidate.model)
+                        val hint = rec?.let {
+                            when (it.status()) {
+                                ModelHealthStatus.QUARANTINED -> "已入小黑屋${ModelHealthManager.formatDurationCompact(it.remainingMs())}"
+                                ModelHealthStatus.COOLDOWN -> "冷冻${ModelHealthManager.formatDurationCompact(it.remainingMs())}"
+                                else -> currentError.take(24)
+                            }
+                        } ?: currentError.take(24)
+                        fallbackErrors.add("${candidate.model} ($hint)")
                         continue
                     } else {
                         break
