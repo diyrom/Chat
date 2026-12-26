@@ -535,7 +535,7 @@ fun ModelSwitcherSheet(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "全自动智能路由 (Auto)",
+                            text = "万阳 · 全自动智能路由",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface
                         )

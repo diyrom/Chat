@@ -188,6 +188,7 @@ fun ChatScreen(
     onConfirmCleanup: () -> Unit,
     onConfirmCleanupDeleteAll: () -> Unit = {},
     onDismissCleanup: () -> Unit,
+    onResolvePendingWeather: () -> Unit = {},
     onShowToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -235,6 +236,24 @@ fun ChatScreen(
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val best = matches?.firstOrNull().orEmpty()
             if (best.isNotBlank()) appendRecognizedText(best)
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        // Whether granted (GPS/Network) or denied (auto IP fallback), resolve weather right away
+        onResolvePendingWeather()
+    }
+
+    LaunchedEffect(state.pendingWeatherRequestId) {
+        if (state.pendingWeatherRequestId != null) {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                )
+            )
         }
     }
 
@@ -834,7 +853,7 @@ private fun ChatTopBar(
                     if (autoRouteEnabled) {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "自动路由已开启",
+                            contentDescription = "万阳智能路由已开启",
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(14.dp)
                         )
@@ -848,7 +867,7 @@ private fun ChatTopBar(
                     }
                     Text(
                         text = when {
-                            autoRouteEnabled -> "自动路由"
+                            autoRouteEnabled -> "万阳路由"
                             modelName.isNotBlank() -> modelName
                             else -> providerName ?: "点击配置 API"
                         },

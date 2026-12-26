@@ -90,6 +90,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onConfirmCleanup = { viewModel.confirmCleanupPlan(forceDeleteAllFiles = false) },
                         onConfirmCleanupDeleteAll = { viewModel.confirmCleanupPlan(forceDeleteAllFiles = true) },
                         onDismissCleanup = viewModel::dismissCleanupPlan,
+                        onResolvePendingWeather = viewModel::resolvePendingWeatherAfterPermission,
                         onShowToast = viewModel::showToast
                     )
 

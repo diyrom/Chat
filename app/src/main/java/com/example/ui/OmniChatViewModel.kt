@@ -44,6 +44,10 @@ import com.example.tts.TtsPresets
 import com.example.tts.TtsToneStyle
 import com.example.tts.TtsUiState
 import com.example.ui.theme.ThemeMode
+import com.example.weather.WanyangIdentity
+import com.example.weather.WeatherAssistant
+import com.example.weather.WeatherIntent
+import com.example.weather.WeatherResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -93,6 +97,7 @@ data class MainUiState(
     val healthRecords: Map<String, ModelHealthRecord> = emptyMap(),
     val isProbingHealth: Boolean = false,
     val healthProbeProgress: String = "",
+    val pendingWeatherRequestId: String? = null,
     val toastMessage: String? = null
 )
 
@@ -122,6 +127,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private var streamingJob: Job? = null
     private val pollingJobs = mutableMapOf<String, Job>()
     private var didAutoRecheckThisSession = false
+    private var pendingWeatherPrompt: String? = null
+    private var pendingWeatherIntent: WeatherIntent? = null
     // Tracks failed provider::model pairs per conversation so Retry always advances to the next model
     private val failedKeysByConversation = mutableMapOf<String, MutableSet<String>>()
     // Tracks providers whose API key returned 401 during this session (cleared when provider is edited/saved)
@@ -315,8 +322,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             repository.preferencesStore.setAutoRouteEnabled(enabled)
             val readyCount = _uiState.value.providers.count { it.hasKeyOrLocal }
             val msg = if (enabled) {
-                if (readyCount > 0) "已开启全自动智能路由（将从 $readyCount 个可用接口自动选型与故障回退）"
-                else "已开启全自动智能路由，请先添加至少一个 AI 接口"
+                if (readyCount > 0) "已开启「万阳」全自动智能路由（将从 $readyCount 个可用接口自动选型与故障回退）"
+                else "已开启「万阳」全自动智能路由，请先添加至少一个 AI 接口"
             } else {
                 "已切换为手动选择模型"
             }
@@ -540,11 +547,20 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         if (prompt.isEmpty() && attachments.isEmpty()) return
         if (state.isStreaming) return
 
-        // Intercept natural-language cleanup requests safely with confirmation card
+        // Intercept natural-language cleanup, 万阳 identity, and live weather requests locally
         if (attachments.isEmpty()) {
             val cleanupPlan = ChatCleanupAgent.detectCleanupIntent(prompt)
             if (cleanupPlan != null) {
                 proposeCleanupPlan(cleanupPlan)
+                return
+            }
+            if (WanyangIdentity.isIdentityQuestion(prompt)) {
+                replyLocallyAsWanyang(prompt, WanyangIdentity.buildReply(), autoSpeak = false)
+                return
+            }
+            val weatherIntent = WeatherAssistant.detectWeatherIntent(prompt)
+            if (weatherIntent != null) {
+                handleWeatherRequest(prompt, weatherIntent)
                 return
             }
         }
@@ -889,9 +905,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             return if (!isAutoRoute) {
                 candidate.model
             } else if (fallbackIndex == 0 && !isRetryAttempt) {
-                "自动·${candidate.taskType.badge} → ${candidate.model}"
+                "万阳·${candidate.taskType.badge} → ${candidate.model}"
             } else {
-                "回退·${candidate.taskType.badge} → ${candidate.model}"
+                "万阳回退·${candidate.taskType.badge} → ${candidate.model}"
             }
         }
 
@@ -1409,8 +1425,121 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    fun previewVoice(sampleText: String = "你好呀，我是 OmniChat！现在的语音是不是比以前更自然、更像真人在跟你聊天了？") {
+    fun previewVoice(sampleText: String = "你好，我叫万阳，很高兴认识你！现在的语音是不是更自然、更像真人在跟你聊天了？") {
         speakMessage("preview_sample", sampleText)
+    }
+
+    private fun replyLocallyAsWanyang(prompt: String, reply: String, autoSpeak: Boolean) {
+        viewModelScope.launch {
+            val convId = ensureConversation(
+                titleHint = prompt.take(24).ifEmpty { "万阳助手" },
+                providerId = _uiState.value.activeProvider?.id ?: "wanyang",
+                modelName = WanyangIdentity.NAME
+            )
+            val now = System.currentTimeMillis()
+            repository.upsertMessage(
+                MessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = convId,
+                    role = "user",
+                    content = prompt,
+                    timestamp = now
+                )
+            )
+            val assistantId = UUID.randomUUID().toString()
+            repository.upsertMessage(
+                MessageEntity(
+                    id = assistantId,
+                    conversationId = convId,
+                    role = "assistant",
+                    content = reply,
+                    modelUsed = "${WanyangIdentity.NAME}·智能路由",
+                    timestamp = now + 1
+                )
+            )
+            if (autoSpeak || _uiState.value.preferences.ttsAutoRead) {
+                speakMessage(assistantId, reply)
+            }
+        }
+    }
+
+    private fun handleWeatherRequest(prompt: String, intent: WeatherIntent) {
+        // Ask for location permission once when user didn't name a city; if denied we auto-fallback to IP
+        if (intent.placeName.isNullOrBlank() && !WeatherAssistant.hasLocationPermission(getApplication())) {
+            pendingWeatherPrompt = prompt
+            pendingWeatherIntent = intent
+            _uiState.update { it.copy(pendingWeatherRequestId = UUID.randomUUID().toString()) }
+            return
+        }
+        executeWeatherQuery(prompt, intent)
+    }
+
+    fun resolvePendingWeatherAfterPermission() {
+        val prompt = pendingWeatherPrompt ?: return
+        val intent = pendingWeatherIntent ?: return
+        pendingWeatherPrompt = null
+        pendingWeatherIntent = null
+        _uiState.update { it.copy(pendingWeatherRequestId = null) }
+        executeWeatherQuery(prompt, intent)
+    }
+
+    private fun executeWeatherQuery(prompt: String, intent: WeatherIntent) {
+        viewModelScope.launch {
+            val convId = ensureConversation(
+                titleHint = "天气：${intent.placeName ?: "当前位置"}",
+                providerId = _uiState.value.activeProvider?.id ?: "wanyang_weather",
+                modelName = "${WanyangIdentity.NAME}·天气"
+            )
+            val now = System.currentTimeMillis()
+            repository.upsertMessage(
+                MessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = convId,
+                    role = "user",
+                    content = prompt,
+                    timestamp = now
+                )
+            )
+            val assistantId = UUID.randomUUID().toString()
+            val placeholder = MessageEntity(
+                id = assistantId,
+                conversationId = convId,
+                role = "assistant",
+                content = "正在获取位置与实时天气预报...",
+                modelUsed = "${WanyangIdentity.NAME}·天气",
+                timestamp = now + 1
+            )
+            repository.upsertMessage(placeholder)
+            _uiState.update { it.copy(isStreaming = true, streamingMessageId = assistantId) }
+
+            val result = WeatherAssistant.queryWeather(getApplication(), intent)
+            val latency = System.currentTimeMillis() - now
+            when (result) {
+                is WeatherResult.Success -> {
+                    repository.updateMessage(
+                        placeholder.copy(
+                            content = result.formattedMessage,
+                            latencyMs = latency,
+                            isError = false
+                        )
+                    )
+                    if (intent.wantsSpeechBroadcast || _uiState.value.preferences.ttsAutoRead) {
+                        speakMessage(assistantId, result.formattedMessage)
+                    }
+                }
+                is WeatherResult.Error -> {
+                    repository.updateMessage(
+                        placeholder.copy(
+                            content = result.message,
+                            latencyMs = latency,
+                            isError = true
+                        )
+                    )
+                    showToast(result.message.take(40))
+                }
+            }
+            _uiState.update { it.copy(isStreaming = false, streamingMessageId = null) }
+        }
     }
 
     fun stopSpeaking() {

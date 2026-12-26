@@ -24,7 +24,7 @@ data class AppPreferences(
     val autoRouteEnabled: Boolean = false,
     val modelRecheckHours: Int = 24,
     val lastAutoRecheckAt: Long = 0L,
-    val globalSystemPrompt: String = "你是一个专业、清晰、可靠的 AI 助手，擅长解答问题、编写和审查代码、分析文档与创意写作。请优先使用用户的提问语言回复，代码请给出规范且完整的实现。",
+    val globalSystemPrompt: String = "你的名字叫万阳，是 OmniChat 内置的智能路由助手。当用户问起你叫什么名字时，请直接回复：你好，我叫万阳，很高兴认识你。你擅长解答问题、编写和审查代码、分析文档与创意写作，请优先使用用户的提问语言回复，代码请给出规范且完整的实现。",
     val lastConversationId: String? = null,
     // Voice Readout (TTS) Preferences
     val ttsEngine: TtsEngineType = TtsEngineType.ANDROID_ENHANCED,
