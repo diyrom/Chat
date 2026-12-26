@@ -38,6 +38,8 @@ import com.example.routing.RecheckInterval
 import com.example.routing.RouteCandidate
 import com.example.routing.RouteTaskType
 import com.example.data.model.ApiProtocol
+import com.example.tts.GeminiTtsCandidate
+import com.example.tts.GeminiTtsResolver
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsManager
 import com.example.tts.TtsPresets
@@ -117,7 +119,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     val ttsManager = TtsManager(
         context = application,
-        onError = { msg -> showToast(msg) }
+        onError = { msg -> showToast(msg) },
+        onNotice = { msg -> showToast(msg) }
     )
     val ttsState: StateFlow<TtsUiState> = ttsManager.state
 
@@ -1460,13 +1463,26 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     // Voice Readout (TTS) Actions
+    fun findGeminiCandidatesForTts(
+        providers: List<ProviderConfig> = _uiState.value.providers,
+        activeProviderId: String? = _uiState.value.activeProvider?.id
+    ): List<GeminiTtsCandidate> {
+        return GeminiTtsResolver.rankGeminiTtsCandidates(providers, activeProviderId)
+    }
+
+    fun geminiTtsProxySummary(
+        providers: List<ProviderConfig> = _uiState.value.providers,
+        activeProviderId: String? = _uiState.value.activeProvider?.id
+    ): String? {
+        val ranked = findGeminiCandidatesForTts(providers, activeProviderId)
+        val top = ranked.firstOrNull() ?: return null
+        val backupNote = if (ranked.size > 1) " 等 ${ranked.size} 个接口" else ""
+        return "「${top.providerName}」(${top.hostSummary})$backupNote"
+    }
+
     fun findGeminiProviderForTts(): ProviderConfig? {
-        return _uiState.value.providers.firstOrNull { p ->
-            p.apiKey.isNotBlank() && (
-                p.protocol == ApiProtocol.GEMINI_NATIVE ||
-                    p.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
-                )
-        }
+        val topId = findGeminiCandidatesForTts().firstOrNull()?.providerId ?: return null
+        return _uiState.value.providers.firstOrNull { it.id == topId }
     }
 
     fun findSiliconFlowProviderForTts(): ProviderConfig? {
@@ -1481,7 +1497,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     fun speakMessage(messageId: String, text: String) {
         val prefs = _uiState.value.preferences
         val ttsKey = keyVault.getKey(TTS_KEY_ID)
-        val geminiProvider = findGeminiProviderForTts()
+        val candidates = findGeminiCandidatesForTts()
+        val topCandidate = candidates.firstOrNull()
         val tone = TtsToneStyle.fromId(prefs.ttsToneStyle)
         ttsManager.speak(
             messageId = messageId,
@@ -1495,10 +1512,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             apiKey = ttsKey,
             apiModel = prefs.ttsApiModel,
             apiVoice = prefs.ttsApiVoice,
-            geminiBaseUrl = geminiProvider?.baseUrl.orEmpty(),
-            geminiApiKey = geminiProvider?.apiKey.orEmpty(),
+            geminiBaseUrl = topCandidate?.baseUrl.orEmpty(),
+            geminiApiKey = topCandidate?.apiKey.orEmpty(),
             geminiVoice = prefs.ttsGeminiVoice,
-            toneStyle = tone
+            toneStyle = tone,
+            geminiCandidates = candidates
         )
     }
 

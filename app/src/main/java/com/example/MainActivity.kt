@@ -130,7 +130,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         preferences = state.preferences,
                         ttsState = ttsState,
                         hasActiveProviderKey = state.activeProvider?.apiKey?.isNotBlank() == true,
-                        hasGeminiProviderKey = viewModel.findGeminiProviderForTts() != null,
+                        geminiProxySummary = viewModel.geminiTtsProxySummary(state.providers, state.activeProvider?.id),
                         hasSiliconFlowProviderKey = viewModel.findSiliconFlowProviderForTts() != null,
                         conversationCount = state.conversations.size,
                         videoCount = state.videoTasks.size,

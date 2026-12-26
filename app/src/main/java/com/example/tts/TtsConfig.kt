@@ -1,11 +1,16 @@
 package com.example.tts
 
+import com.example.data.model.ApiProtocol
+import com.example.data.model.ProviderConfig
+import com.example.data.remote.UrlResolver
 import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 enum class TtsEngineType(val displayName: String, val subtitle: String) {
-    GEMINI_TTS("Gemini 真人语音", "超拟真情感语气 · 直接复用已配置 Gemini Key"),
+    GEMINI_TTS("Gemini 真人语音", "自动跟随接口管理的 Gemini / 中转代理 · 失败时自动回退本机"),
     OPENAI_COMPATIBLE("开源神经语音", "支持 CosyVoice2、Kokoro、Fish Speech、ChatTTS、OpenAI"),
     ANDROID_ENHANCED("本机系统语音", "免费离线 · 音质取决于手机已安装的语音包")
 }
@@ -196,21 +201,41 @@ object TtsAudioUtils {
         return out
     }
 
-    fun buildGeminiTtsEndpoint(baseUrl: String, model: String): String {
-        val trimmed = baseUrl.trim().trimEnd('/').ifBlank {
-            "https://generativelanguage.googleapis.com"
+    fun extractProxyRoot(baseUrl: String): String {
+        var clean = baseUrl.trim().trimEnd('/')
+        if (clean.isEmpty()) return "https://generativelanguage.googleapis.com"
+        val lower = clean.lowercase()
+        clean = when {
+            lower.endsWith("/chat/completions") -> clean.dropLast("/chat/completions".length).trimEnd('/')
+            lower.endsWith("/audio/speech") -> clean.dropLast("/audio/speech".length).trimEnd('/')
+            lower.endsWith("/models") -> clean.dropLast("/models".length).trimEnd('/')
+            else -> clean
         }
+        val after = clean.lowercase()
+        clean = when {
+            after.endsWith("/v1beta") -> clean.dropLast("/v1beta".length).trimEnd('/')
+            after.endsWith("/v1") -> clean.dropLast("/v1".length).trimEnd('/')
+            after.endsWith("/v4") -> clean.dropLast("/v4".length).trimEnd('/')
+            after.endsWith("/v2") -> clean.dropLast("/v2".length).trimEnd('/')
+            else -> clean
+        }
+        return clean.ifEmpty { "https://generativelanguage.googleapis.com" }
+    }
+
+    fun buildGeminiTtsEndpoint(baseUrl: String, model: String): String {
+        val root = extractProxyRoot(baseUrl)
         val cleanModel = model.trim().removePrefix("models/").ifBlank { GeminiTtsVoices.DEFAULT_MODEL }
+        return "$root/v1beta/models/$cleanModel:generateContent"
+    }
+
+    fun buildOpenAiSpeechEndpoint(baseUrl: String): String {
+        val clean = baseUrl.trim().trimEnd('/')
         return when {
-            trimmed.contains("/v1beta", ignoreCase = true) -> {
-                val root = trimmed.substringBefore("/v1beta")
-                "$root/v1beta/models/$cleanModel:generateContent"
-            }
-            trimmed.contains("/v1", ignoreCase = true) -> {
-                val root = trimmed.substringBefore("/v1")
-                "$root/v1beta/models/$cleanModel:generateContent"
-            }
-            else -> "$trimmed/v1beta/models/$cleanModel:generateContent"
+            clean.endsWith("/audio/speech", true) -> clean
+            clean.endsWith("/chat/completions", true) ->
+                clean.dropLast("/chat/completions".length).trimEnd('/') + "/audio/speech"
+            clean.endsWith("/v1", true) -> "$clean/audio/speech"
+            else -> "${extractProxyRoot(clean)}/v1/audio/speech"
         }
     }
 
@@ -220,12 +245,150 @@ object TtsAudioUtils {
             ?.optJSONObject("content")
             ?.optJSONArray("parts") ?: return null
         for (i in 0 until parts.length()) {
-            val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+            val inline = parts.optJSONObject(i)?.optJSONObject("inlineData")
+                ?: parts.optJSONObject(i)?.optJSONObject("inline_data")
+                ?: continue
             val data = inline.optString("data")
             if (data.isNotBlank()) {
-                return data to inline.optString("mimeType", "audio/L16;rate=24000")
+                val mime = inline.optString("mimeType")
+                    .ifBlank { inline.optString("mime_type", "audio/L16;rate=24000") }
+                return data to mime
             }
         }
         return null
+    }
+
+    /**
+     * Extracts base64-encoded audio returned via OpenAI-compatible audio chat completions
+     * (`choices[0].message.audio.data`) when a reverse proxy translates Gemini audio responses.
+     */
+    fun extractOpenAiChatAudio(json: JSONObject): Pair<String, String>? {
+        val msg = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+            ?: return null
+        val audioObj = msg.optJSONObject("audio")
+        if (audioObj != null) {
+            val data = audioObj.optString("data")
+            if (data.isNotBlank()) {
+                val fmt = audioObj.optString("format", "wav").lowercase()
+                val mime = when (fmt) {
+                    "mp3" -> "audio/mpeg"
+                    "pcm", "pcm16", "l16" -> "audio/L16;rate=24000"
+                    else -> "audio/wav"
+                }
+                return data to mime
+            }
+        }
+        val contentArr = msg.optJSONArray("content")
+        if (contentArr != null) {
+            for (i in 0 until contentArr.length()) {
+                val item = contentArr.optJSONObject(i) ?: continue
+                val inputAudio = item.optJSONObject("input_audio") ?: item.optJSONObject("audio")
+                val data = inputAudio?.optString("data").orEmpty()
+                if (data.isNotBlank()) {
+                    val fmt = inputAudio?.optString("format", "wav").orEmpty().lowercase()
+                    val mime = if (fmt == "mp3") "audio/mpeg" else "audio/wav"
+                    return data to mime
+                }
+            }
+        }
+        return null
+    }
+}
+
+data class GeminiTtsCandidate(
+    val providerId: String,
+    val providerName: String,
+    val baseUrl: String,
+    val apiKey: String,
+    val protocol: ApiProtocol,
+    val availableModels: List<String>,
+    val defaultModel: String,
+    val score: Int,
+    val hostSummary: String
+)
+
+object GeminiTtsResolver {
+    private val OFFICIAL_CLOUD_HOSTS = setOf(
+        "generativelanguage.googleapis.com",
+        "api.openai.com",
+        "api.anthropic.com",
+        "api.deepseek.com",
+        "api.siliconflow.cn",
+        "dashscope.aliyuncs.com",
+        "api.moonshot.cn",
+        "open.bigmodel.cn",
+        "api.groq.com"
+    )
+
+    fun extractHost(baseUrl: String): String = runCatching {
+        URI(baseUrl.trim()).host?.takeIf { it.isNotBlank() }
+    }.getOrNull() ?: baseUrl.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
+
+    fun isOfficialCloudHost(baseUrl: String): Boolean {
+        val host = extractHost(baseUrl).lowercase()
+        return OFFICIAL_CLOUD_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
+
+    fun isGeminiCapableProvider(p: ProviderConfig): Boolean {
+        if (!UrlResolver.isValidHttpUrl(p.baseUrl)) return false
+        return p.protocol == ApiProtocol.GEMINI_NATIVE ||
+            p.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) ||
+            p.baseUrl.contains("gemini", ignoreCase = true) ||
+            p.name.contains("gemini", ignoreCase = true) ||
+            p.defaultModel.contains("gemini", ignoreCase = true) ||
+            p.availableModels.any { it.contains("gemini", ignoreCase = true) }
+    }
+
+    /**
+     * Dynamically resolves Gemini-capable providers and OpenAI-compatible reverse proxies
+     * from「接口管理」, supporting server-managed remote Keys (arbitrary/blank local Key)
+     * and zero hardcoded URLs so any proxy change applies immediately.
+     */
+    fun rankGeminiTtsCandidates(
+        providers: List<ProviderConfig>,
+        activeProviderId: String? = null
+    ): List<GeminiTtsCandidate> {
+        val candidates = mutableListOf<GeminiTtsCandidate>()
+
+        for (p in providers) {
+            if (!UrlResolver.isValidHttpUrl(p.baseUrl)) continue
+            val isOfficial = isOfficialCloudHost(p.baseUrl)
+            // Unconfigured official templates without a key cannot work; custom relays hold keys remotely
+            if (isOfficial && p.apiKey.isBlank()) continue
+
+            val hasGeminiModels = p.defaultModel.contains("gemini", ignoreCase = true) ||
+                p.availableModels.any { it.contains("gemini", ignoreCase = true) }
+            val isGemini = isGeminiCapableProvider(p)
+            val isCustomProxy = !isOfficial && p.protocol == ApiProtocol.OPENAI_COMPATIBLE
+
+            if (!isGemini && !isCustomProxy) continue
+
+            var score = 0
+            if (hasGeminiModels) score += 50
+            if (p.protocol == ApiProtocol.GEMINI_NATIVE) score += 35
+            if (p.name.contains("gemini", ignoreCase = true) || p.baseUrl.contains("gemini", ignoreCase = true)) {
+                score += 20
+            }
+            if (isCustomProxy && !isGemini) score += 5 // fallback relay not yet fetched models
+            if (p.id == activeProviderId) score += 25
+            if (p.isActive) score += 10
+            if (p.apiKey.isNotBlank()) score += 10
+
+            candidates.add(
+                GeminiTtsCandidate(
+                    providerId = p.id,
+                    providerName = p.name,
+                    baseUrl = p.baseUrl.trim(),
+                    apiKey = p.apiKey.trim(),
+                    protocol = p.protocol,
+                    availableModels = p.availableModels,
+                    defaultModel = p.defaultModel.trim(),
+                    score = score,
+                    hostSummary = extractHost(p.baseUrl)
+                )
+            )
+        }
+
+        return candidates.sortedByDescending { it.score }
     }
 }

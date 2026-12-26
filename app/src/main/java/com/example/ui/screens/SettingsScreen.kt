@@ -59,6 +59,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.local.AppPreferences
 import com.example.tts.GeminiTtsVoices
@@ -75,7 +76,7 @@ fun SettingsScreen(
     preferences: AppPreferences,
     ttsState: TtsUiState,
     hasActiveProviderKey: Boolean,
-    hasGeminiProviderKey: Boolean,
+    geminiProxySummary: String?,
     hasSiliconFlowProviderKey: Boolean,
     conversationCount: Int,
     videoCount: Int,
@@ -259,19 +260,30 @@ fun SettingsScreen(
                         AnimatedVisibility(visible = preferences.ttsEngine == TtsEngineType.GEMINI_TTS) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                Text(
-                                    text = if (hasGeminiProviderKey) {
-                                        "已检测到可用的 Gemini 接口 Key，点选音色即可直接试听（模型：${GeminiTtsVoices.DEFAULT_MODEL}）"
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (geminiProxySummary != null) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                                     } else {
-                                        "未检测到 Gemini API Key：请先在「接口管理」添加 Gemini，或切换为「开源神经语音」使用 CosyVoice2。"
+                                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
                                     },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (hasGeminiProviderKey) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    }
-                                )
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (geminiProxySummary != null) {
+                                            "已自动跟随「接口管理」：$geminiProxySummary · 代理地址变更时自动同步；若当前代理不支持语音将自动回退本机自然语音。"
+                                        } else {
+                                            "暂未在「接口管理」发现含 Gemini 模型或自定义中转代理：请先添加接口并拉取模型；当前试听/朗读将自动回退本机自然语音。"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (geminiProxySummary != null) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        },
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
                                 Text(
                                     text = "选择真人音色",
                                     style = MaterialTheme.typography.labelMedium,
@@ -602,10 +614,16 @@ fun SettingsScreen(
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Rounded.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Text("本地数据与隐私", style = MaterialTheme.typography.titleMedium)
+                            Text("本地数据与隐私", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                         Text(
                             text = "当前已保存 $conversationCount 个对话、$videoCount 条视频记录。所有聊天记录仅存储在您的设备本地 SQLite 中，API Key 经 Android Keystore 加密存储，直连您配置的接口地址。",
