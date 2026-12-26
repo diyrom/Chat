@@ -15,13 +15,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
@@ -100,8 +104,24 @@ object WeatherAssistant {
         "的天气预报", "天气预报", "的天气情况", "天气情况", "天气怎么样", "的天气如何",
         "的天气", "天气", "怎么样", "如何", "情况", "预报", "气温", "多少度",
         "冷不冷", "热不热", "下雨吗", "会下雨吗", "下雪吗", "有台风吗",
-        "吗", "呢", "啊", "吧", "呀", "啦"
+        "未来几天", "这几天", "最近", "吗", "呢", "啊", "吧", "呀", "啦"
     )
+
+    private val ADMIN_SUFFIXES = listOf(
+        "特别行政区", "自治县", "自治区", "自治州", "风景区", "开发区",
+        "街道", "新区", "古城", "古镇", "地区", "镇", "乡", "县", "区", "市", "旗", "盟", "村"
+    )
+
+    private val weatherHttpClient: OkHttpClient by lazy {
+        AiApiClient.httpClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val geocodeCache = ConcurrentHashMap<String, ResolvedLocation>()
 
     fun detectWeatherIntent(
         rawPrompt: String,
@@ -243,11 +263,73 @@ object WeatherAssistant {
             .replace("请问", "")
             .trim()
 
-        if (s.isBlank() || s.length > 20) return null
+        if (s.isBlank() || s.length > 24) return null
         val invalidOnly = setOf("今天", "明天", "后天", "现在", "什么", "怎样", "哪里", "我", "你", "他", "它")
         if (s in invalidOnly) return null
         return s
     }
+
+    /**
+     * Generates prioritized search query variants for Chinese provinces, cities, counties (县),
+     * districts (区), towns (镇), and townships (乡) so geocoders match small places reliably.
+     */
+    fun buildPlaceQueryVariants(rawPlace: String): List<String> {
+        val cleaned = rawPlace
+            .replace(Regex("[·•,\\s]+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return emptyList()
+
+        val variants = linkedSetOf<String>()
+        variants.add(cleaned)
+
+        val compact = cleaned.replace(" ", "")
+        variants.add(compact)
+
+        // Progressive tail extraction for hierarchical names like "湖南省湘西州凤凰县" or "浙江东阳横店镇"
+        val splitTokens = cleaned.split(" ").filter { it.isNotBlank() }
+        if (splitTokens.size >= 2) {
+            variants.add(splitTokens.last())
+            variants.add(splitTokens.takeLast(2).joinToString(""))
+        }
+
+        // Split after administrative level delimiters inside compact string
+        val delimRegex = Regex("(?:特别行政区|自治区|自治州|省|市|州|盟|地区|县|区)")
+        val matches = delimRegex.findAll(compact).toList()
+        if (matches.isNotEmpty()) {
+            for (m in matches) {
+                val tail = compact.substring(m.range.last + 1).trim()
+                if (tail.length >= 2) {
+                    variants.add(tail)
+                }
+            }
+            // Also include the last complete segment ending with a delimiter (e.g., "湘西州凤凰县" -> "凤凰县")
+            if (matches.size >= 2) {
+                val prevEnd = matches[matches.size - 2].range.last + 1
+                val lastFullUnit = compact.substring(prevEnd).trim()
+                if (lastFullUnit.length >= 2) {
+                    variants.add(lastFullUnit)
+                }
+            }
+        }
+
+        // Strip trailing administrative suffixes ("阳朔县" -> "阳朔", "横店镇" -> "横店")
+        val snapshot = variants.toList()
+        for (v in snapshot) {
+            for (suffix in ADMIN_SUFFIXES) {
+                if (v.endsWith(suffix)) {
+                    val base = v.removeSuffix(suffix).trim()
+                    if (base.length >= 2) {
+                        variants.add(base)
+                    }
+                }
+            }
+        }
+
+        return variants.filter { it.length >= 2 }.take(8)
+    }
+
+    private fun containsCjk(text: String): Boolean =
+        text.any { ch -> Character.UnicodeScript.of(ch.code) == Character.UnicodeScript.HAN }
 
     private fun shortDate(date: LocalDate): String =
         "${date.monthValue}月${date.dayOfMonth}日"
@@ -274,14 +356,16 @@ object WeatherAssistant {
         }
 
         val resolvedLoc = if (!intent.placeName.isNullOrBlank()) {
-            geocodePlace(intent.placeName)
-                ?: return@withContext WeatherResult.Error("未找到「${intent.placeName}」对应的位置，请检查地名是否准确（例如：北京、上海、广州市、东京）。")
+            geocodePlace(context, intent.placeName)
+                ?: return@withContext WeatherResult.Error(
+                    "未找到「${intent.placeName}」对应的位置。如果是乡镇或小县城，可以加上省/市前缀再试（例如：广西阳朔县、浙江东阳横店镇、湖南凤凰县）。"
+                )
         } else {
             val deviceLoc = if (hasLocationPermission(context)) getDeviceLocation(context) else null
             deviceLoc
                 ?: getIpLocation()
                 ?: return@withContext WeatherResult.Error(
-                    "无法获取您当前的位置（定位未授权/未开启，且 IP 定位也失败），暂时无法查询天气情况。您可以允许定位权限，或直接发送「城市名 + 天气预报」指定地名。"
+                    "无法获取您当前的位置（定位未授权/未开启，且 IP 定位也失败），暂时无法查询天气情况。您可以允许定位权限，或直接发送「城市/县镇名 + 天气预报」指定地名。"
                 )
         }
 
@@ -294,25 +378,237 @@ object WeatherAssistant {
         )
     }
 
-    private fun geocodePlace(placeName: String): ResolvedLocation? = runCatching {
-        val encoded = URLEncoder.encode(placeName.trim(), "UTF-8")
-        val url = "https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=1&language=zh&format=json"
+    /**
+     * Multi-tier geocoding engineered for Chinese counties (县城), districts (区), and towns (镇):
+     * 1) In-memory cache
+     * 2) Open-Meteo Geocoding API (CN-priority scoring across query variants)
+     * 3) OpenStreetMap Nominatim (comprehensive coverage of Chinese counties, towns, and villages)
+     * 4) Android built-in Geocoder (strong mainland China OEM/system coverage)
+     * 5) Photon (Komoot OSM geocoder backup)
+     */
+    private fun geocodePlace(context: Context, placeName: String): ResolvedLocation? {
+        val raw = placeName.trim()
+        geocodeCache[raw]?.let { return it }
+
+        val variants = buildPlaceQueryVariants(raw)
+        val isCjk = containsCjk(raw)
+
+        // Tier 1: Open-Meteo Geocoding (try exact variants first, CN-biased scoring)
+        for (variant in variants) {
+            val hit = geocodeViaOpenMeteo(variant, raw, isCjk)
+            if (hit != null) {
+                cacheGeocode(raw, hit)
+                return hit
+            }
+        }
+
+        // Tier 2: OpenStreetMap Nominatim (excellent for Chinese 县城 / 镇 / 乡 / 古镇)
+        for (variant in variants.take(4)) {
+            val hit = geocodeViaNominatim(variant, isCjk)
+            if (hit != null) {
+                cacheGeocode(raw, hit)
+                return hit
+            }
+        }
+
+        // Tier 3: Device system Geocoder (works great on real phones in China)
+        for (variant in variants.take(4)) {
+            val hit = geocodeViaAndroid(context, variant, raw)
+            if (hit != null) {
+                cacheGeocode(raw, hit)
+                return hit
+            }
+        }
+
+        // Tier 4: Photon (OSM backup if Nominatim is throttled or unavailable)
+        for (variant in variants.take(3)) {
+            val hit = geocodeViaPhoton(variant, raw, isCjk)
+            if (hit != null) {
+                cacheGeocode(raw, hit)
+                return hit
+            }
+        }
+
+        return null
+    }
+
+    private fun cacheGeocode(key: String, location: ResolvedLocation) {
+        if (geocodeCache.size > 64) geocodeCache.clear()
+        geocodeCache[key] = location
+    }
+
+    private fun geocodeViaOpenMeteo(
+        query: String,
+        originalRaw: String,
+        preferChina: Boolean
+    ): ResolvedLocation? = runCatching {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=8&language=zh&format=json"
         val req = Request.Builder().url(url).get().build()
-        AiApiClient.httpClient.newCall(req).execute().use { resp ->
+        weatherHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body?.string().orEmpty()
             val results = JSONObject(body).optJSONArray("results") ?: return null
             if (results.length() == 0) return null
-            val first = results.getJSONObject(0)
-            val lat = first.optDouble("latitude", Double.NaN)
-            val lon = first.optDouble("longitude", Double.NaN)
+
+            var bestObj: JSONObject? = null
+            var bestScore = Int.MIN_VALUE
+            val coreHint = originalRaw.replace(Regex("[省市县区镇乡州\\s]"), "")
+
+            for (i in 0 until results.length()) {
+                val obj = results.optJSONObject(i) ?: continue
+                val lat = obj.optDouble("latitude", Double.NaN)
+                val lon = obj.optDouble("longitude", Double.NaN)
+                if (lat.isNaN() || lon.isNaN()) continue
+                val name = obj.optString("name")
+                val admin1 = obj.optString("admin1")
+                val admin2 = obj.optString("admin2")
+                val countryCode = obj.optString("country_code")
+
+                var score = 0
+                if (preferChina && countryCode.equals("CN", ignoreCase = true)) score += 60
+                if (name == query || name == originalRaw) score += 40
+                else if (name.contains(query) || query.contains(name)) score += 20
+                if (admin1.isNotBlank() && originalRaw.contains(admin1.removeSuffix("省").removeSuffix("市"))) score += 30
+                if (admin2.isNotBlank() && originalRaw.contains(admin2.removeSuffix("市").removeSuffix("州"))) score += 25
+                if (coreHint.isNotBlank() && (name.contains(coreHint) || coreHint.contains(name))) score += 15
+                // Prefer populated places slightly over obscure tiny duplicates
+                val pop = obj.optLong("population", 0L)
+                if (pop > 50_000) score += 8
+                else if (pop > 5_000) score += 4
+
+                // If query is CJK, skip completely unrelated non-China hits with weak match
+                if (preferChina && !countryCode.equals("CN", ignoreCase = true) && score < 25) {
+                    continue
+                }
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestObj = obj
+                }
+            }
+
+            val chosen = bestObj ?: return null
+            val lat = chosen.optDouble("latitude", Double.NaN)
+            val lon = chosen.optDouble("longitude", Double.NaN)
             if (lat.isNaN() || lon.isNaN()) return null
-            val name = first.optString("name").ifBlank { placeName }
-            val admin1 = first.optString("admin1")
-            val display = if (admin1.isNotBlank() && !name.contains(admin1) && admin1 != name) {
-                "$admin1 · $name"
-            } else name
-            ResolvedLocation(lat, lon, display, "指定地名")
+            val name = chosen.optString("name").ifBlank { originalRaw }
+            val admin1 = chosen.optString("admin1")
+            val admin2 = chosen.optString("admin2")
+            val display = listOf(admin1, admin2, name)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(" · ")
+                .ifBlank { name }
+            ResolvedLocation(lat, lon, display, "指定地名（Open-Meteo）")
+        }
+    }.getOrNull()
+
+    private fun geocodeViaNominatim(query: String, preferChina: Boolean): ResolvedLocation? = runCatching {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val countryParam = if (preferChina) "&countrycodes=cn" else ""
+        val url = "https://nominatim.openstreetmap.org/search?q=$encoded&format=jsonv2&addressdetails=1&accept-language=zh-CN&limit=5$countryParam"
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "OmniChat-Android/1.0 (WeatherLookup)")
+            .header("Accept-Language", "zh-CN,zh;q=0.9")
+            .get()
+            .build()
+        weatherHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val arr = JSONArray(resp.body?.string().orEmpty())
+            if (arr.length() == 0) return null
+            val first = arr.optJSONObject(0) ?: return null
+            val lat = first.optString("lat").toDoubleOrNull() ?: return null
+            val lon = first.optString("lon").toDoubleOrNull() ?: return null
+
+            val addr = first.optJSONObject("address")
+            val display = if (addr != null) {
+                val state = addr.optString("state").ifBlank { addr.optString("province") }
+                val city = addr.optString("city").ifBlank { addr.optString("prefecture") }
+                val county = addr.optString("county").ifBlank { addr.optString("city_district") }
+                val town = addr.optString("town")
+                    .ifBlank { addr.optString("suburb") }
+                    .ifBlank { addr.optString("village") }
+                listOf(state, city, county, town)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .takeLast(3)
+                    .joinToString(" · ")
+            } else ""
+
+            val fallbackName = first.optString("name")
+                .ifBlank { first.optString("display_name").substringBefore(",").trim() }
+                .ifBlank { query }
+            ResolvedLocation(
+                latitude = lat,
+                longitude = lon,
+                displayName = display.ifBlank { fallbackName },
+                sourceLabel = "指定地名（OSM 地图）"
+            )
+        }
+    }.getOrNull()
+
+    @Suppress("DEPRECATION")
+    private fun geocodeViaAndroid(
+        context: Context,
+        query: String,
+        originalRaw: String
+    ): ResolvedLocation? = runCatching {
+        if (!Geocoder.isPresent()) return null
+        val geocoder = Geocoder(context, Locale.SIMPLIFIED_CHINESE)
+        val addresses = geocoder.getFromLocationName(query, 3) ?: return null
+        val addr = addresses.firstOrNull() ?: return null
+        val lat = addr.latitude
+        val lon = addr.longitude
+        if (lat == 0.0 && lon == 0.0) return null
+        val display = listOfNotNull(
+            addr.adminArea?.takeIf { it.isNotBlank() },
+            addr.locality?.takeIf { it.isNotBlank() },
+            addr.subLocality?.takeIf { it.isNotBlank() } ?: addr.subAdminArea?.takeIf { it.isNotBlank() }
+        ).distinct().joinToString(" · ").ifBlank { originalRaw }
+        ResolvedLocation(lat, lon, display, "指定地名（系统地理编码）")
+    }.getOrNull()
+
+    private fun geocodeViaPhoton(
+        query: String,
+        originalRaw: String,
+        preferChina: Boolean
+    ): ResolvedLocation? = runCatching {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = "https://photon.komoot.io/api/?q=$encoded&limit=5"
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "OmniChat-Android/1.0 (WeatherLookup)")
+            .get()
+            .build()
+        weatherHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val features = JSONObject(resp.body?.string().orEmpty()).optJSONArray("features") ?: return null
+            var chosen: JSONObject? = null
+            for (i in 0 until features.length()) {
+                val f = features.optJSONObject(i) ?: continue
+                val props = f.optJSONObject("properties") ?: continue
+                val countryCode = props.optString("countrycode")
+                if (!preferChina || countryCode.equals("CN", ignoreCase = true)) {
+                    chosen = f
+                    break
+                }
+            }
+            val target = chosen ?: if (!preferChina) features.optJSONObject(0) else null
+            if (target == null) return null
+            val coords = target.optJSONObject("geometry")?.optJSONArray("coordinates") ?: return null
+            if (coords.length() < 2) return null
+            val lon = coords.optDouble(0, Double.NaN)
+            val lat = coords.optDouble(1, Double.NaN)
+            if (lat.isNaN() || lon.isNaN()) return null
+            val props = target.optJSONObject("properties")
+            val display = listOf(
+                props?.optString("state").orEmpty(),
+                props?.optString("city").orEmpty().ifBlank { props?.optString("county").orEmpty() },
+                props?.optString("name").orEmpty()
+            ).filter { it.isNotBlank() }.distinct().joinToString(" · ").ifBlank { originalRaw }
+            ResolvedLocation(lat, lon, display, "指定地名（Photon）")
         }
     }.getOrNull()
 
@@ -389,7 +685,7 @@ object WeatherAssistant {
         // Primary: ipwho.is (HTTPS, Chinese city names, zero key)
         runCatching {
             val req = Request.Builder().url("https://ipwho.is/?lang=zh-CN").get().build()
-            AiApiClient.httpClient.newCall(req).execute().use { resp ->
+            weatherHttpClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val json = JSONObject(resp.body?.string().orEmpty())
                     if (json.optBoolean("success", false)) {
@@ -409,7 +705,7 @@ object WeatherAssistant {
         // Fallback: geojs.io (HTTPS, zero key)
         return runCatching {
             val req = Request.Builder().url("https://get.geojs.io/v1/ip/geo.json").get().build()
-            AiApiClient.httpClient.newCall(req).execute().use { resp ->
+            weatherHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val json = JSONObject(resp.body?.string().orEmpty())
                 val lat = json.optString("latitude").toDoubleOrNull() ?: return null
@@ -434,7 +730,7 @@ object WeatherAssistant {
             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max" +
             "&timezone=auto&forecast_days=16"
         val req = Request.Builder().url(url).get().build()
-        AiApiClient.httpClient.newCall(req).execute().use { resp ->
+        weatherHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val json = JSONObject(resp.body?.string().orEmpty())
             val daily = json.getJSONObject("daily")

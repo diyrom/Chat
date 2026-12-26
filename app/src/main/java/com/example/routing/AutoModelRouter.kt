@@ -211,7 +211,10 @@ object AutoModelRouter {
         nowMs: Long = System.currentTimeMillis(),
         excludedKeys: Set<String> = emptySet(),
         excludedProviderIds: Set<String> = emptySet(),
-        maxCount: Int = 8
+        maxCount: Int = 8,
+        preferredProviderId: String? = null,
+        preferredModel: String? = null,
+        stickinessBonus: Int = 0
     ): List<RouteCandidate> {
         val readyProviders = providers.filter {
             it.hasKeyOrLocal && it.id !in excludedProviderIds
@@ -284,12 +287,19 @@ object AutoModelRouter {
                 var score = scoreChatModel(taskType, model)
                 if (model == provider.defaultModel && !isNonChatModel(model)) score += 2
                 if (provider.id == activeProviderId) score += 2
+                val isStickyMatch = stickinessBonus > 0 &&
+                    provider.id == preferredProviderId &&
+                    model == preferredModel
+                if (isStickyMatch) {
+                    score += stickinessBonus
+                }
                 val candidate = RouteCandidate(
                     provider = provider,
                     model = model,
                     score = score,
                     taskType = taskType,
-                    reason = buildReason(taskType, provider.name, model)
+                    reason = if (isStickyMatch) "延续会话上下文 · ${provider.name}"
+                    else buildReason(taskType, provider.name, model)
                 )
                 if (status == ModelHealthStatus.DUE_RECHECK) {
                     recheckCandidates.add(candidate.copy(score = score - 15))

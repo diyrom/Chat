@@ -177,4 +177,34 @@ class AutoModelRouterTest {
         )
         assertTrue(noVideoLeft.isEmpty())
     }
+
+    @Test
+    fun rankCandidatesHonorsStickyConversationModel() {
+        // Without stickiness, GENERAL_CHAT picks gemini-2.5-flash over deepseek-chat
+        val defaultPick = AutoModelRouter.rankCandidates(RouteTaskType.GENERAL_CHAT, providers).first()
+        assertEquals("gemini-2.5-flash", defaultPick.model)
+
+        // With stickiness on the conversation's previous working model (deepseek-chat), follow-up stays on it
+        val stickyPick = AutoModelRouter.rankCandidates(
+            taskType = RouteTaskType.GENERAL_CHAT,
+            providers = providers,
+            preferredProviderId = "p_deepseek",
+            preferredModel = "deepseek-chat",
+            stickinessBonus = 45
+        ).first()
+        assertEquals("p_deepseek", stickyPick.provider.id)
+        assertEquals("deepseek-chat", stickyPick.model)
+        assertTrue(stickyPick.reason.contains("上下文"))
+
+        // If the sticky model is excluded (e.g. failed), it cleanly rotates to the next healthy model
+        val fallbackPick = AutoModelRouter.rankCandidates(
+            taskType = RouteTaskType.GENERAL_CHAT,
+            providers = providers,
+            excludedKeys = setOf("p_deepseek::deepseek-chat"),
+            preferredProviderId = "p_deepseek",
+            preferredModel = "deepseek-chat",
+            stickinessBonus = 45
+        ).first()
+        assertEquals("gemini-2.5-flash", fallbackPick.model)
+    }
 }

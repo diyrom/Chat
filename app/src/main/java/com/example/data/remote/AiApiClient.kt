@@ -6,6 +6,7 @@ import com.example.data.model.ApiProtocol
 import com.example.data.model.AttachmentType
 import com.example.data.model.ChatAttachment
 import com.example.data.model.ProviderConfig
+import com.example.routing.AutoModelRouter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -103,20 +104,17 @@ object AiApiClient {
             })
         }
 
-        history.filter { !it.isError && it.role in setOf("user", "assistant") }.forEach { msg ->
+        val canSeeImages = AutoModelRouter.isVisionCapable(model)
+        val normalized = normalizeHistory(history)
+        normalized.forEach { msg ->
             val attachments = ChatAttachment.listFromJson(msg.attachmentsJson)
-            val hasImages = attachments.any { it.type == AttachmentType.IMAGE }
+            val imageAttachments = attachments.filter { it.type == AttachmentType.IMAGE }
             if (msg.role == "user" && attachments.isNotEmpty()) {
                 val textWithFiles = buildTextWithFileContents(msg.content, attachments)
-                if (hasImages) {
+                if (imageAttachments.isNotEmpty() && canSeeImages) {
                     val contentArr = JSONArray()
-                    if (textWithFiles.isNotBlank()) {
-                        contentArr.put(JSONObject().apply {
-                            put("type", "text")
-                            put("text", textWithFiles)
-                        })
-                    }
-                    attachments.filter { it.type == AttachmentType.IMAGE }.forEach { att ->
+                    val missingImageNotes = mutableListOf<String>()
+                    imageAttachments.forEach { att ->
                         val b64 = AttachmentHelper.readFileAsBase64(att.localPath)
                         if (b64 != null) {
                             contentArr.put(JSONObject().apply {
@@ -125,16 +123,35 @@ object AiApiClient {
                                     put("url", "data:${att.mimeType};base64,$b64")
                                 })
                             })
+                        } else {
+                            missingImageNotes.add("[图片附件：${att.name}]")
                         }
                     }
-                    messagesArr.put(JSONObject().apply {
-                        put("role", "user")
-                        put("content", contentArr)
-                    })
+                    val combinedText = listOfNotNull(
+                        textWithFiles.takeIf(String::isNotBlank),
+                        missingImageNotes.takeIf { it.isNotEmpty() }?.joinToString(" ")
+                    ).joinToString("\n")
+                    if (combinedText.isNotBlank()) {
+                        contentArr.put(JSONObject().apply {
+                            put("type", "text")
+                            put("text", combinedText)
+                        })
+                    }
+                    if (contentArr.length() > 0) {
+                        messagesArr.put(JSONObject().apply {
+                            put("role", "user")
+                            put("content", contentArr)
+                        })
+                    }
                 } else {
+                    val imageNotes = imageAttachments.joinToString(" ") { "[用户曾发送图片：${it.name}]" }
+                    val combinedText = listOf(imageNotes, textWithFiles)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                        .ifBlank { "[附件]" }
                     messagesArr.put(JSONObject().apply {
                         put("role", "user")
-                        put("content", textWithFiles)
+                        put("content", combinedText)
                     })
                 }
             } else {
@@ -244,35 +261,64 @@ object AiApiClient {
     ) {
         val url = UrlResolver.geminiChatUrl(provider.baseUrl, model, streamEnabled)
         val contentsArr = JSONArray()
-        history.filter { !it.isError && it.role in setOf("user", "assistant") }.forEach { msg ->
+        val normalized = normalizeHistory(history, requireLeadingUser = true)
+        val canSeeImages = AutoModelRouter.isVisionCapable(model)
+        normalized.forEach { msg ->
             val partsArr = JSONArray()
             val attachments = ChatAttachment.listFromJson(msg.attachmentsJson)
-            val textContent = if (msg.role == "user") {
-                buildTextWithFileContents(msg.content, attachments.filter { it.mimeType != "application/pdf" })
-            } else msg.content
+            val missingNotes = mutableListOf<String>()
+            val binaryParts = mutableListOf<JSONObject>()
 
-            if (textContent.isNotBlank()) {
-                partsArr.put(JSONObject().put("text", textContent))
-            }
             if (msg.role == "user") {
                 attachments.forEach { att ->
-                    if (att.type == AttachmentType.IMAGE || att.mimeType == "application/pdf") {
+                    if (att.type == AttachmentType.IMAGE) {
+                        if (canSeeImages) {
+                            val b64 = AttachmentHelper.readFileAsBase64(att.localPath)
+                            if (b64 != null) {
+                                binaryParts.add(JSONObject().put("inlineData", JSONObject().apply {
+                                    put("mimeType", att.mimeType)
+                                    put("data", b64)
+                                }))
+                            } else {
+                                missingNotes.add("[图片附件：${att.name}]")
+                            }
+                        } else {
+                            missingNotes.add("[用户曾发送图片：${att.name}]")
+                        }
+                    } else if (att.mimeType == "application/pdf") {
                         val b64 = AttachmentHelper.readFileAsBase64(att.localPath)
                         if (b64 != null) {
-                            partsArr.put(JSONObject().put("inlineData", JSONObject().apply {
+                            binaryParts.add(JSONObject().put("inlineData", JSONObject().apply {
                                 put("mimeType", att.mimeType)
                                 put("data", b64)
                             }))
+                        } else {
+                            missingNotes.add("[PDF 文档：${att.name}]")
                         }
                     }
                 }
             }
-            if (partsArr.length() > 0) {
-                contentsArr.put(JSONObject().apply {
-                    put("role", if (msg.role == "assistant") "model" else "user")
-                    put("parts", partsArr)
-                })
+
+            val baseText = if (msg.role == "user") {
+                buildTextWithFileContents(msg.content, attachments.filter { it.mimeType != "application/pdf" })
+            } else msg.content
+
+            val textContent = listOfNotNull(
+                missingNotes.takeIf { it.isNotEmpty() }?.joinToString(" "),
+                baseText.takeIf(String::isNotBlank)
+            ).joinToString("\n")
+
+            if (textContent.isNotBlank()) {
+                partsArr.put(JSONObject().put("text", textContent))
             }
+            binaryParts.forEach { partsArr.put(it) }
+            if (partsArr.length() == 0) {
+                partsArr.put(JSONObject().put("text", "[继续]"))
+            }
+            contentsArr.put(JSONObject().apply {
+                put("role", if (msg.role == "assistant") "model" else "user")
+                put("parts", partsArr)
+            })
         }
 
         val bodyJson = JSONObject().apply {
@@ -362,22 +408,31 @@ object AiApiClient {
     ) {
         val url = UrlResolver.anthropicMessagesUrl(provider.baseUrl)
         val messagesArr = JSONArray()
-        history.filter { !it.isError && it.role in setOf("user", "assistant") }.forEach { msg ->
+        val normalized = normalizeHistory(history, requireLeadingUser = true)
+        val canSeeImages = AutoModelRouter.isVisionCapable(model)
+        normalized.forEach { msg ->
             val attachments = ChatAttachment.listFromJson(msg.attachmentsJson)
             if (msg.role == "user" && attachments.isNotEmpty()) {
                 val blocks = JSONArray()
+                val missingNotes = mutableListOf<String>()
                 attachments.forEach { att ->
                     if (att.type == AttachmentType.IMAGE) {
-                        val b64 = AttachmentHelper.readFileAsBase64(att.localPath)
-                        if (b64 != null) {
-                            blocks.put(JSONObject().apply {
-                                put("type", "image")
-                                put("source", JSONObject().apply {
-                                    put("type", "base64")
-                                    put("media_type", att.mimeType)
-                                    put("data", b64)
+                        if (canSeeImages) {
+                            val b64 = AttachmentHelper.readFileAsBase64(att.localPath)
+                            if (b64 != null) {
+                                blocks.put(JSONObject().apply {
+                                    put("type", "image")
+                                    put("source", JSONObject().apply {
+                                        put("type", "base64")
+                                        put("media_type", att.mimeType)
+                                        put("data", b64)
+                                    })
                                 })
-                            })
+                            } else {
+                                missingNotes.add("[图片附件：${att.name}]")
+                            }
+                        } else {
+                            missingNotes.add("[用户曾发送图片：${att.name}]")
                         }
                     } else if (att.mimeType == "application/pdf") {
                         val b64 = AttachmentHelper.readFileAsBase64(att.localPath)
@@ -390,18 +445,27 @@ object AiApiClient {
                                     put("data", b64)
                                 })
                             })
+                        } else {
+                            missingNotes.add("[PDF 文档：${att.name}]")
                         }
                     }
                 }
-                val textWithFiles = buildTextWithFileContents(
+                val baseText = buildTextWithFileContents(
                     msg.content,
                     attachments.filter { it.mimeType != "application/pdf" && it.type != AttachmentType.IMAGE }
                 )
+                val textWithFiles = listOfNotNull(
+                    missingNotes.takeIf { it.isNotEmpty() }?.joinToString(" "),
+                    baseText.takeIf(String::isNotBlank)
+                ).joinToString("\n")
                 if (textWithFiles.isNotBlank()) {
                     blocks.put(JSONObject().apply {
                         put("type", "text")
                         put("text", textWithFiles)
                     })
+                }
+                if (blocks.length() == 0) {
+                    blocks.put(JSONObject().put("type", "text").put("text", "[附件]"))
                 }
                 messagesArr.put(JSONObject().apply {
                     put("role", "user")
@@ -676,6 +740,72 @@ object AiApiClient {
                 )
             }
         )
+    }
+
+    private val PLACEHOLDER_CONTENTS = setOf(
+        "（已停止生成）",
+        "（未收到内容）",
+        "正在获取位置与实时天气预报..."
+    )
+
+    /**
+     * Cleans and normalizes conversation history for reliable multi-turn context across
+     * OpenAI, Gemini, and Anthropic protocols:
+     * - Drops error messages, blank messages, and local UI placeholder strings.
+     * - Merges consecutive same-role messages (preserving attachments JSON arrays).
+     * - Optionally trims leading assistant turns so strict alternating APIs never reject history.
+     * - Caps total turns to [maxMessages] while starting cleanly on a user turn.
+     */
+    fun normalizeHistory(
+        history: List<MessageEntity>,
+        requireLeadingUser: Boolean = false,
+        maxMessages: Int = 40
+    ): List<MessageEntity> {
+        val valid = history.filter { msg ->
+            if (msg.isError) return@filter false
+            if (msg.role != "user" && msg.role != "assistant") return@filter false
+            val trimmed = msg.content.trim()
+            if (trimmed in PLACEHOLDER_CONTENTS) return@filter false
+            val hasAttachments = msg.role == "user" && ChatAttachment.listFromJson(msg.attachmentsJson).isNotEmpty()
+            trimmed.isNotEmpty() || hasAttachments
+        }
+        if (valid.isEmpty()) return emptyList()
+
+        val merged = mutableListOf<MessageEntity>()
+        for (msg in valid) {
+            val prev = merged.lastOrNull()
+            if (prev != null && prev.role == msg.role) {
+                val combinedContent = listOf(prev.content.trim(), msg.content.trim())
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n\n")
+                val combinedAttachments = if (msg.role == "user") {
+                    val a1 = ChatAttachment.listFromJson(prev.attachmentsJson)
+                    val a2 = ChatAttachment.listFromJson(msg.attachmentsJson)
+                    val all = (a1 + a2).distinctBy { it.id.ifBlank { it.localPath.ifBlank { it.name } } }
+                    if (all.isNotEmpty()) ChatAttachment.listToJson(all) else "[]"
+                } else "[]"
+                merged[merged.lastIndex] = prev.copy(
+                    content = combinedContent,
+                    attachmentsJson = combinedAttachments,
+                    timestamp = msg.timestamp
+                )
+            } else {
+                merged.add(msg)
+            }
+        }
+
+        val sliced = if (merged.size > maxMessages) {
+            merged.takeLast(maxMessages)
+        } else merged
+
+        val result = if (requireLeadingUser) {
+            sliced.dropWhile { it.role != "user" }
+        } else if (sliced.size > 1 && sliced.first().role == "assistant") {
+            sliced.dropWhile { it.role != "user" }.ifEmpty { sliced }
+        } else {
+            sliced
+        }
+        return result
     }
 
     private fun buildTextWithFileContents(prompt: String, attachments: List<ChatAttachment>): String {

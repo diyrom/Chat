@@ -71,4 +71,33 @@ class WeatherAndIdentityTest {
         assertFalse(WanyangIdentity.isIdentityQuestion("帮我总结这份报告"))
         assertTrue(WanyangIdentity.buildReply().startsWith("你好，我叫万阳，很高兴认识你！"))
     }
+
+    @Test
+    fun chineseCountyAndTownVariantsAndExtraction() {
+        val today = LocalDate.of(2026, 12, 26)
+
+        val county = WeatherAssistant.detectWeatherIntent("阳朔县天气", today)
+        assertNotNull(county)
+        assertEquals("阳朔县", county!!.placeName)
+        val countyVariants = WeatherAssistant.buildPlaceQueryVariants("阳朔县")
+        assertTrue(countyVariants.contains("阳朔县"))
+        assertTrue(countyVariants.contains("阳朔"))
+
+        val town = WeatherAssistant.detectWeatherIntent("帮我查一下横店镇明天天气预报", today)
+        assertNotNull(town)
+        assertEquals("横店镇", town!!.placeName)
+        assertEquals(today.plusDays(1), town.targetDate)
+        val townVariants = WeatherAssistant.buildPlaceQueryVariants("横店镇")
+        assertTrue(townVariants.contains("横店镇"))
+        assertTrue(townVariants.contains("横店"))
+
+        val hierarchical = WeatherAssistant.detectWeatherIntent("湖南省湘西州凤凰县后天天气怎么样", today)
+        assertNotNull(hierarchical)
+        assertEquals("湖南省湘西州凤凰县", hierarchical!!.placeName)
+        assertEquals(today.plusDays(2), hierarchical.targetDate)
+        val hVariants = WeatherAssistant.buildPlaceQueryVariants("湖南省湘西州凤凰县")
+        assertTrue(hVariants.contains("湖南省湘西州凤凰县"))
+        assertTrue(hVariants.contains("凤凰县"))
+        assertTrue(hVariants.contains("凤凰"))
+    }
 }

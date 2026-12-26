@@ -127,10 +127,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private var streamingJob: Job? = null
     private val pollingJobs = mutableMapOf<String, Job>()
     private var didAutoRecheckThisSession = false
+    private var didRestoreLastConversation = false
     private var pendingWeatherPrompt: String? = null
     private var pendingWeatherIntent: WeatherIntent? = null
     // Tracks failed provider::model pairs per conversation so Retry always advances to the next model
     private val failedKeysByConversation = mutableMapOf<String, MutableSet<String>>()
+    // Tracks last successful (providerId, model) per conversation to preserve context stability across follow-up turns
+    private val lastSuccessfulByConversation = mutableMapOf<String, Pair<String, String>>()
     // Tracks providers whose API key returned 401 during this session (cleared when provider is edited/saved)
     private val authFailedProviderIds = mutableSetOf<String>()
     private val failedVideoProviderIds = mutableSetOf<String>()
@@ -149,10 +152,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.preferencesStore.preferencesFlow.collectLatest { prefs ->
                 _uiState.update { it.copy(preferences = prefs) }
-                if (_uiState.value.currentConversationId == null && prefs.lastConversationId != null) {
-                    val exists = repository.getMessagesOnce(prefs.lastConversationId)
-                    if (exists.isNotEmpty() || _uiState.value.conversations.any { it.id == prefs.lastConversationId }) {
-                        selectConversation(prefs.lastConversationId)
+                if (!didRestoreLastConversation) {
+                    didRestoreLastConversation = true
+                    if (_uiState.value.currentConversationId == null && prefs.lastConversationId != null) {
+                        val exists = repository.getMessagesOnce(prefs.lastConversationId)
+                        if (exists.isNotEmpty() || _uiState.value.conversations.any { it.id == prefs.lastConversationId }) {
+                            selectConversation(prefs.lastConversationId)
+                        }
                     }
                 }
             }
@@ -279,6 +285,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 protectedPaths = protectedPaths
             )
             failedKeysByConversation.remove(id)
+            lastSuccessfulByConversation.remove(id)
             if (_uiState.value.currentConversationId == id) {
                 startNewChat()
             }
@@ -298,6 +305,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             repository.clearVideoTasks()
             val (deletedCount, freedBytes) = WorkspaceManager.clearAllUserFiles(getApplication())
             failedKeysByConversation.clear()
+            lastSuccessfulByConversation.clear()
             _uiState.update { it.copy(pendingAttachments = emptyList(), messageZipExports = emptyMap()) }
             startNewChat()
             refreshStorageSummary()
@@ -358,6 +366,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             failedKeysByConversation.values.forEach { set ->
                 set.removeAll { it.startsWith("${id}::") }
             }
+            lastSuccessfulByConversation.entries.removeAll { it.value.first == id }
             showToast("已删除接口配置")
         }
     }
@@ -604,18 +613,46 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 RouteTaskType.GENERAL_CHAT
             } else detectedTask
 
+            val readyIds = readyProviders.map { it.id }.toSet()
+            val activeConv = state.currentConversationId?.let { cid ->
+                state.conversations.firstOrNull { it.id == cid }
+            }
+            val stickyPair = (state.currentConversationId?.let { lastSuccessfulByConversation[it] }
+                ?: activeConv?.let { c ->
+                    if (!c.providerId.isNullOrBlank() && !c.modelName.isNullOrBlank()) {
+                        c.providerId to c.modelName
+                    } else null
+                })?.takeIf { it.first in readyIds }
+
+            val stickinessBonus = if (stickyPair != null) {
+                val stickyModel = stickyPair.second
+                when (routingTask) {
+                    RouteTaskType.GENERAL_CHAT, RouteTaskType.DOCUMENT -> 45
+                    RouteTaskType.VISION -> if (AutoModelRouter.isVisionCapable(stickyModel)) 45 else 0
+                    RouteTaskType.CODING -> if (AutoModelRouter.isCodingStrongModel(stickyModel)) 45 else 0
+                    RouteTaskType.DEEP_REASONING -> if (AutoModelRouter.isReasoningModel(stickyModel)) 45 else 0
+                    else -> 0
+                }
+            } else 0
+
             val candidates = AutoModelRouter.rankCandidates(
                 taskType = routingTask,
                 providers = readyProviders,
                 activeProviderId = state.activeProvider?.id,
                 healthRecords = state.healthRecords,
-                excludedProviderIds = authFailedProviderIds
+                excludedProviderIds = authFailedProviderIds,
+                preferredProviderId = stickyPair?.first,
+                preferredModel = stickyPair?.second,
+                stickinessBonus = stickinessBonus
             ).ifEmpty {
                 AutoModelRouter.rankCandidates(
                     taskType = routingTask,
                     providers = readyProviders,
                     activeProviderId = state.activeProvider?.id,
-                    healthRecords = state.healthRecords
+                    healthRecords = state.healthRecords,
+                    preferredProviderId = stickyPair?.first,
+                    preferredModel = stickyPair?.second,
+                    stickinessBonus = stickinessBonus
                 )
             }
             if (candidates.isEmpty()) {
@@ -1027,6 +1064,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         healthManager.recordSuccess(candidate.provider.id, candidate.model)
                         convFailedKeys.remove(candidateKey)
                         authFailedProviderIds.remove(candidate.provider.id)
+                        lastSuccessfulByConversation[conversationId] = candidate.provider.id to candidate.model
                     } else if (currentError != null && !hasOutput) {
                         healthManager.recordFailure(candidate.provider.id, candidate.model, currentError)
                         convFailedKeys.add(candidateKey)
@@ -1093,7 +1131,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         isError = errorMsg != null && parsedContent.isBlank()
                     )
                 )
-                repository.touchConversation(conversationId, activeCandidate.provider.id, activeCandidate.model)
+                if (errorMsg == null || parsedContent.isNotBlank()) {
+                    repository.touchConversation(conversationId, activeCandidate.provider.id, activeCandidate.model)
+                }
                 _uiState.update {
                     it.copy(
                         isStreaming = false,
@@ -1683,6 +1723,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             toDelete.forEach {
                 repository.deleteConversation(it.id)
                 failedKeysByConversation.remove(it.id)
+                lastSuccessfulByConversation.remove(it.id)
             }
             val (deletedFiles, freedBytes) = WorkspaceManager.deleteConversationFiles(
                 context = getApplication(),
@@ -1797,6 +1838,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 toDelete.forEach {
                     repository.deleteConversation(it.id)
                     failedKeysByConversation.remove(it.id)
+                    lastSuccessfulByConversation.remove(it.id)
                 }
                 val (convFiles, convFreed) = WorkspaceManager.deleteConversationFiles(
                     context = getApplication(),
