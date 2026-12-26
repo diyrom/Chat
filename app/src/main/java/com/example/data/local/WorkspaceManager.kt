@@ -549,6 +549,132 @@ object WorkspaceManager {
         freed
     }
 
+    /**
+     * Deletes all local attachments, extracted ZIP folders, exported repacked ZIPs, and video files
+     * exclusively referenced by [deletedMessages] / [deletedVideoPaths], while preserving anything
+     * still referenced by [remainingMessages] or [protectedPaths].
+     */
+    suspend fun deleteConversationFiles(
+        context: Context,
+        deletedMessages: List<MessageEntity>,
+        remainingMessages: List<MessageEntity>,
+        deletedVideoPaths: List<String> = emptyList(),
+        protectedPaths: Set<String> = emptySet()
+    ): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        deleteFilesForMessages(
+            deletedMessages = deletedMessages,
+            remainingMessages = remainingMessages,
+            exportsRoot = exportsDir(context),
+            deletedVideoPaths = deletedVideoPaths,
+            protectedPaths = protectedPaths
+        )
+    }
+
+    /**
+     * Pure JVM-testable helper to remove files belonging exclusively to deleted messages.
+     */
+    fun deleteFilesForMessages(
+        deletedMessages: List<MessageEntity>,
+        remainingMessages: List<MessageEntity>,
+        exportsRoot: File,
+        deletedVideoPaths: List<String> = emptyList(),
+        protectedPaths: Set<String> = emptySet()
+    ): Pair<Int, Long> {
+        val deletedAttachments = deletedMessages.flatMap {
+            com.example.data.model.ChatAttachment.listFromJson(it.attachmentsJson)
+        }
+        val keptAttachments = remainingMessages.flatMap {
+            com.example.data.model.ChatAttachment.listFromJson(it.attachmentsJson)
+        }
+
+        val keptPaths = buildSet {
+            addAll(protectedPaths)
+            keptAttachments.forEach { att ->
+                if (att.localPath.isNotBlank()) add(att.localPath)
+                if (att.workspaceDirPath.isNotBlank()) add(att.workspaceDirPath)
+            }
+        }
+        val keptProjectIds = keptAttachments
+            .filter { it.type == com.example.data.model.AttachmentType.ARCHIVE && it.language.isNotBlank() }
+            .map { it.language }
+            .toSet()
+
+        val candidatePaths = linkedSetOf<String>()
+        val candidateProjectIds = mutableSetOf<String>()
+        deletedAttachments.forEach { att ->
+            if (att.localPath.isNotBlank() && att.localPath !in keptPaths) {
+                candidatePaths.add(att.localPath)
+            }
+            if (att.workspaceDirPath.isNotBlank() && att.workspaceDirPath !in keptPaths) {
+                candidatePaths.add(att.workspaceDirPath)
+            }
+            if (att.type == com.example.data.model.AttachmentType.ARCHIVE &&
+                att.language.isNotBlank() &&
+                att.language !in keptProjectIds
+            ) {
+                candidateProjectIds.add(att.language)
+            }
+        }
+        deletedVideoPaths.forEach { vp ->
+            if (vp.isNotBlank() && vp !in keptPaths) {
+                candidatePaths.add(vp)
+            }
+        }
+
+        var deletedCount = 0
+        var freedBytes = 0L
+
+        candidatePaths.forEach { path ->
+            val f = File(path)
+            if (f.exists()) {
+                val size = if (f.isDirectory) {
+                    f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                } else f.length()
+                val ok = if (f.isDirectory) f.deleteRecursively() else f.delete()
+                if (ok) {
+                    deletedCount++
+                    freedBytes += size
+                }
+                val metaFile = File(f.parentFile, "${f.name}.meta.json")
+                if (metaFile.exists()) metaFile.delete()
+            }
+        }
+
+        // Remove repacked export ZIPs belonging exclusively to deleted archive projects
+        if (candidateProjectIds.isNotEmpty() && exportsRoot.exists()) {
+            exportsRoot.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".zip") }
+                ?.forEach { zip ->
+                    val metaFile = File(zip.parentFile, "${zip.name}.meta.json")
+                    val meta = readJsonFile(metaFile)
+                    val projectId = meta?.optString("projectId").orEmpty()
+                    if (projectId in candidateProjectIds && zip.absolutePath !in keptPaths) {
+                        val size = zip.length()
+                        if (zip.delete()) {
+                            deletedCount++
+                            freedBytes += size
+                        }
+                        if (metaFile.exists()) metaFile.delete()
+                    }
+                }
+        }
+
+        return deletedCount to freedBytes
+    }
+
+    suspend fun clearAllUserFiles(context: Context): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        pruneKeepLatest(
+            context = context,
+            keepLatestExports = 0,
+            keepLatestProjects = 0,
+            keepLatestAttachments = 0,
+            clearTtsCache = true
+        ).let { (c, f) ->
+            val videosFreed = clearCategory(context, WorkspaceItemKind.VIDEO)
+            c to (f + videosFreed)
+        }
+    }
+
     private fun readJsonFile(file: File): JSONObject? {
         if (!file.exists()) return null
         return runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()

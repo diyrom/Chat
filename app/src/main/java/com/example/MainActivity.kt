@@ -87,7 +87,8 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onDeleteVideoTask = viewModel::deleteVideoTask,
                         onSpeakMessage = viewModel::speakMessage,
                         onStopSpeaking = viewModel::stopSpeaking,
-                        onConfirmCleanup = viewModel::confirmCleanupPlan,
+                        onConfirmCleanup = { viewModel.confirmCleanupPlan(forceDeleteAllFiles = false) },
+                        onConfirmCleanupDeleteAll = { viewModel.confirmCleanupPlan(forceDeleteAllFiles = true) },
                         onDismissCleanup = viewModel::dismissCleanupPlan,
                         onShowToast = viewModel::showToast
                     )

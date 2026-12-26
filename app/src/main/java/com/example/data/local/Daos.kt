@@ -66,6 +66,15 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC")
     suspend fun getByConversationOnce(conversationId: String): List<MessageEntity>
 
+    @Query("SELECT * FROM messages WHERE conversationId != :excludedConversationId")
+    suspend fun getMessagesExcludingConversation(excludedConversationId: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE conversationId NOT IN (:excludedIds)")
+    suspend fun getMessagesExcludingConversations(excludedIds: List<String>): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE conversationId IN (:conversationIds)")
+    suspend fun getMessagesForConversations(conversationIds: List<String>): List<MessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: MessageEntity)
 

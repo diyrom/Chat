@@ -157,6 +157,7 @@ fun CleanupConfirmCard(
     previewHint: String,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
+    onConfirmDeleteAll: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -210,6 +211,17 @@ fun CleanupConfirmCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TextButton(onClick = onDismiss) { Text("取消") }
+                if (onConfirmDeleteAll != null && plan.cleanFiles &&
+                    (plan.keepLatestAttachments > 0 || plan.keepLatestProjects > 0 || plan.keepLatestExports > 0)
+                ) {
+                    Spacer(Modifier.width(4.dp))
+                    OutlinedButton(
+                        onClick = onConfirmDeleteAll,
+                        modifier = Modifier.testTag("cleanup_delete_all_button")
+                    ) {
+                        Text("全部删除")
+                    }
+                }
                 Spacer(Modifier.width(6.dp))
                 Button(
                     onClick = onConfirm,
@@ -219,7 +231,7 @@ fun CleanupConfirmCard(
                     ),
                     modifier = Modifier.testTag("cleanup_confirm_button")
                 ) {
-                    Text("确认清理")
+                    Text(if (plan.cleanFiles && plan.keepLatestAttachments == 0 && !plan.cleanConversations) "确认删除" else "确认清理")
                 }
             }
         }

@@ -186,6 +186,7 @@ fun ChatScreen(
     onSpeakMessage: (String, String) -> Unit,
     onStopSpeaking: () -> Unit,
     onConfirmCleanup: () -> Unit,
+    onConfirmCleanupDeleteAll: () -> Unit = {},
     onDismissCleanup: () -> Unit,
     onShowToast: (String) -> Unit
 ) {
@@ -598,6 +599,7 @@ fun ChatScreen(
                             plan = plan,
                             previewHint = state.pendingCleanupHint,
                             onConfirm = onConfirmCleanup,
+                            onConfirmDeleteAll = onConfirmCleanupDeleteAll,
                             onDismiss = onDismissCleanup,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )

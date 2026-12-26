@@ -40,6 +40,15 @@ class ChatRepository(
     suspend fun getMessagesOnce(conversationId: String): List<MessageEntity> =
         messageDao.getByConversationOnce(conversationId)
 
+    suspend fun getMessagesExcludingConversation(excludedConversationId: String): List<MessageEntity> =
+        messageDao.getMessagesExcludingConversation(excludedConversationId)
+
+    suspend fun getMessagesExcludingConversations(excludedIds: List<String>): List<MessageEntity> =
+        if (excludedIds.isEmpty()) emptyList() else messageDao.getMessagesExcludingConversations(excludedIds)
+
+    suspend fun getMessagesForConversations(conversationIds: List<String>): List<MessageEntity> =
+        if (conversationIds.isEmpty()) emptyList() else messageDao.getMessagesForConversations(conversationIds)
+
     suspend fun saveProvider(config: ProviderConfig): ProviderConfig {
         val id = config.id.ifBlank { UUID.randomUUID().toString() }
         val normalizedUrl = config.baseUrl.trim().trimEnd('/')

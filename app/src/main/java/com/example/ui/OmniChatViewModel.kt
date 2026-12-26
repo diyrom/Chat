@@ -251,9 +251,35 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteConversation(id: String) {
         viewModelScope.launch {
+            val deletedMessages = repository.getMessagesOnce(id)
+            val remainingMessages = repository.getMessagesExcludingConversation(id)
+            val linkedVideos = _uiState.value.videoTasks.filter { it.conversationId == id }
+            val protectedPaths = _uiState.value.pendingAttachments.mapNotNull {
+                it.localPath.takeIf(String::isNotBlank)
+            }.toSet()
+
+            linkedVideos.forEach { task ->
+                pollingJobs.remove(task.id)?.cancel()
+                repository.deleteVideoTask(task.id)
+            }
             repository.deleteConversation(id)
+
+            val (deletedCount, freedBytes) = WorkspaceManager.deleteConversationFiles(
+                context = getApplication(),
+                deletedMessages = deletedMessages,
+                remainingMessages = remainingMessages,
+                deletedVideoPaths = linkedVideos.map { it.localVideoPath },
+                protectedPaths = protectedPaths
+            )
+            failedKeysByConversation.remove(id)
             if (_uiState.value.currentConversationId == id) {
                 startNewChat()
+            }
+            refreshStorageSummary()
+            if (deletedCount > 0) {
+                showToast("已删除对话，并清理 $deletedCount 个关联文件（释放 ${formatFileSize(freedBytes)}）")
+            } else {
+                showToast("已删除对话")
             }
         }
     }
@@ -263,8 +289,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             stopStreaming()
             repository.clearAllConversations()
             repository.clearVideoTasks()
+            val (deletedCount, freedBytes) = WorkspaceManager.clearAllUserFiles(getApplication())
+            failedKeysByConversation.clear()
+            _uiState.update { it.copy(pendingAttachments = emptyList(), messageZipExports = emptyMap()) }
             startNewChat()
-            showToast("已清空所有对话与视频记录")
+            refreshStorageSummary()
+            showToast(
+                if (deletedCount > 0) "已清空所有对话与 $deletedCount 个关联文件（释放 ${formatFileSize(freedBytes)}）"
+                else "已清空所有对话与视频记录"
+            )
         }
     }
 
@@ -1510,13 +1543,32 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val all = _uiState.value.conversations.sortedByDescending { it.updatedAt }
             val toDelete = all.drop(keepCount.coerceAtLeast(0))
-            toDelete.forEach { repository.deleteConversation(it.id) }
+            val deletedIds = toDelete.map { it.id }
+            val deletedMessages = repository.getMessagesForConversations(deletedIds)
+            val remainingMessages = repository.getMessagesExcludingConversations(deletedIds)
+            val linkedVideos = _uiState.value.videoTasks.filter { it.conversationId in deletedIds }
+            linkedVideos.forEach { task ->
+                pollingJobs.remove(task.id)?.cancel()
+                repository.deleteVideoTask(task.id)
+            }
+            toDelete.forEach {
+                repository.deleteConversation(it.id)
+                failedKeysByConversation.remove(it.id)
+            }
+            val (deletedFiles, freedBytes) = WorkspaceManager.deleteConversationFiles(
+                context = getApplication(),
+                deletedMessages = deletedMessages,
+                remainingMessages = remainingMessages,
+                deletedVideoPaths = linkedVideos.map { it.localVideoPath }
+            )
             if (_uiState.value.currentConversationId != null &&
                 toDelete.any { it.id == _uiState.value.currentConversationId }
             ) {
                 startNewChat()
             }
-            showToast("已清理 ${toDelete.size} 条旧对话，保留最近 $keepCount 条")
+            refreshStorageSummary()
+            val fileNote = if (deletedFiles > 0) "，同步清理 $deletedFiles 个关联文件（${formatFileSize(freedBytes)}）" else ""
+            showToast("已清理 ${toDelete.size} 条旧对话$fileNote，保留最近 $keepCount 条")
         }
     }
 
@@ -1531,25 +1583,35 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private fun proposeCleanupPlan(plan: CleanupPlan) {
         viewModelScope.launch {
             val summary = WorkspaceManager.inspectStorage(getApplication())
+            val totalFilesOnDisk = summary.exports.size + summary.projects.size + summary.attachments.size
             val oldExports = summary.exports.drop(plan.keepLatestExports).size
             val oldProjects = summary.projects.drop(plan.keepLatestProjects).size
             val oldAttachments = summary.attachments.drop(plan.keepLatestAttachments).size
+            val willDeleteFiles = oldExports + oldProjects + oldAttachments
+            val hasCache = summary.cacheBytes > 0L && plan.cleanTtsCache
             val oldChats = _uiState.value.conversations
                 .sortedByDescending { it.updatedAt }
                 .drop(plan.keepLatestConversations).size
 
             val hintParts = mutableListOf<String>()
             if (plan.cleanFiles) {
-                hintParts.add("预计清理：${oldExports} 个旧 ZIP、${oldProjects} 个解压副本、${oldAttachments} 个旧附件及缓存")
+                val diskInfo = "当前共有：${summary.exports.size} 个修复包、${summary.projects.size} 个解压副本、${summary.attachments.size} 个附件（共 ${formatFileSize(summary.totalBytes)}）"
+                val actionInfo = if (willDeleteFiles == 0 && !hasCache && totalFilesOnDisk > 0) {
+                    "按保留规则本次将删除 0 个（可点下方按钮改为「全部删除」）"
+                } else {
+                    "预计删除：${oldExports} 个修复包、${oldProjects} 个解压副本、${oldAttachments} 个附件" +
+                        if (hasCache) " 及语音缓存" else ""
+                }
+                hintParts.add("$diskInfo\n$actionInfo")
             }
             if (plan.cleanConversations) {
-                hintParts.add("预计清理：${oldChats} 条旧对话")
+                hintParts.add("预计清理：$oldChats 条旧对话及其关联文件")
             }
             _uiState.update {
                 it.copy(
                     storageSummary = summary,
                     pendingCleanupPlan = plan,
-                    pendingCleanupHint = hintParts.joinToString(" · ")
+                    pendingCleanupHint = hintParts.joinToString("\n")
                 )
             }
         }
@@ -1559,8 +1621,17 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(pendingCleanupPlan = null, pendingCleanupHint = "") }
     }
 
-    fun confirmCleanupPlan() {
-        val plan = _uiState.value.pendingCleanupPlan ?: return
+    fun confirmCleanupPlan(forceDeleteAllFiles: Boolean = false) {
+        val rawPlan = _uiState.value.pendingCleanupPlan ?: return
+        val plan = if (forceDeleteAllFiles) {
+            rawPlan.copy(
+                cleanFiles = true,
+                keepLatestExports = 0,
+                keepLatestProjects = 0,
+                keepLatestAttachments = 0,
+                cleanTtsCache = true
+            )
+        } else rawPlan
         _uiState.update { it.copy(pendingCleanupPlan = null, pendingCleanupHint = "") }
         viewModelScope.launch {
             var deletedItems = 0
@@ -1575,12 +1646,37 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 )
                 deletedItems += c
                 freedBytes += f
+                if (plan.keepLatestAttachments == 0) {
+                    _uiState.update { it.copy(pendingAttachments = emptyList()) }
+                }
+                if (plan.keepLatestExports == 0) {
+                    _uiState.update { it.copy(messageZipExports = emptyMap()) }
+                }
             }
             var deletedChats = 0
             if (plan.cleanConversations) {
                 val sorted = _uiState.value.conversations.sortedByDescending { it.updatedAt }
                 val toDelete = sorted.drop(plan.keepLatestConversations.coerceAtLeast(0))
-                toDelete.forEach { repository.deleteConversation(it.id) }
+                val deletedIds = toDelete.map { it.id }
+                val deletedMessages = repository.getMessagesForConversations(deletedIds)
+                val remainingMessages = repository.getMessagesExcludingConversations(deletedIds)
+                val linkedVideos = _uiState.value.videoTasks.filter { it.conversationId in deletedIds }
+                linkedVideos.forEach { task ->
+                    pollingJobs.remove(task.id)?.cancel()
+                    repository.deleteVideoTask(task.id)
+                }
+                toDelete.forEach {
+                    repository.deleteConversation(it.id)
+                    failedKeysByConversation.remove(it.id)
+                }
+                val (convFiles, convFreed) = WorkspaceManager.deleteConversationFiles(
+                    context = getApplication(),
+                    deletedMessages = deletedMessages,
+                    remainingMessages = remainingMessages,
+                    deletedVideoPaths = linkedVideos.map { it.localVideoPath }
+                )
+                deletedItems += convFiles
+                freedBytes += convFreed
                 deletedChats = toDelete.size
                 if (_uiState.value.currentConversationId != null &&
                     toDelete.any { it.id == _uiState.value.currentConversationId }
@@ -1591,9 +1687,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             refreshStorageSummary()
             val summaryMsg = buildString {
                 append("清理完成！")
-                if (plan.cleanFiles) append("删除 $deletedItems 个旧文件（释放 ${formatFileSize(freedBytes)}）")
+                if (deletedItems > 0 || plan.cleanFiles) {
+                    append("删除 $deletedItems 个文件（释放 ${formatFileSize(freedBytes)}）")
+                }
                 if (deletedChats > 0) {
-                    if (plan.cleanFiles) append("，")
+                    if (deletedItems > 0 || plan.cleanFiles) append("，")
                     append("删除 $deletedChats 条旧对话")
                 }
             }
