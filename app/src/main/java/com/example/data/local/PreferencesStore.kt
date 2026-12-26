@@ -5,8 +5,10 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.tts.TtsEngineType
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -18,7 +20,18 @@ data class AppPreferences(
     val streamingEnabled: Boolean = true,
     val showReasoning: Boolean = true,
     val globalSystemPrompt: String = "你是一个专业、清晰、可靠的 AI 助手，擅长解答问题、编写和审查代码、分析文档与创意写作。请优先使用用户的提问语言回复，代码请给出规范且完整的实现。",
-    val lastConversationId: String? = null
+    val lastConversationId: String? = null,
+    // Voice Readout (TTS) Preferences
+    val ttsEngine: TtsEngineType = TtsEngineType.ANDROID_ENHANCED,
+    val ttsAutoRead: Boolean = false,
+    val ttsSkipCode: Boolean = true,
+    val ttsSpeechRate: Float = 1.0f,
+    val ttsPitch: Float = 1.0f,
+    val ttsSystemVoiceName: String = "",
+    val ttsApiBaseUrl: String = "https://api.siliconflow.cn/v1",
+    val ttsApiModel: String = "FunAudioLLM/CosyVoice2-0.5B",
+    val ttsApiVoice: String = "FunAudioLLM/CosyVoice2-0.5B:anna",
+    val ttsApiKeyHint: String = ""
 )
 
 class PreferencesStore(private val context: Context) {
@@ -27,6 +40,17 @@ class PreferencesStore(private val context: Context) {
     private val keyShowReasoning = booleanPreferencesKey("show_reasoning")
     private val keyGlobalSystemPrompt = stringPreferencesKey("global_system_prompt")
     private val keyLastConversationId = stringPreferencesKey("last_conversation_id")
+
+    private val keyTtsEngine = stringPreferencesKey("tts_engine")
+    private val keyTtsAutoRead = booleanPreferencesKey("tts_auto_read")
+    private val keyTtsSkipCode = booleanPreferencesKey("tts_skip_code")
+    private val keyTtsRate = floatPreferencesKey("tts_rate")
+    private val keyTtsPitch = floatPreferencesKey("tts_pitch")
+    private val keyTtsSysVoice = stringPreferencesKey("tts_sys_voice")
+    private val keyTtsApiBase = stringPreferencesKey("tts_api_base")
+    private val keyTtsApiModel = stringPreferencesKey("tts_api_model")
+    private val keyTtsApiVoice = stringPreferencesKey("tts_api_voice")
+    private val keyTtsApiKeyHint = stringPreferencesKey("tts_api_key_hint")
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
         AppPreferences(
@@ -37,7 +61,19 @@ class PreferencesStore(private val context: Context) {
             showReasoning = prefs[keyShowReasoning] ?: true,
             globalSystemPrompt = prefs[keyGlobalSystemPrompt]
                 ?: "你是一个专业、清晰、可靠的 AI 助手，擅长解答问题、编写和审查代码、分析文档与创意写作。请优先使用用户的提问语言回复，代码请给出规范且完整的实现。",
-            lastConversationId = prefs[keyLastConversationId]
+            lastConversationId = prefs[keyLastConversationId],
+            ttsEngine = runCatching {
+                TtsEngineType.valueOf(prefs[keyTtsEngine] ?: TtsEngineType.ANDROID_ENHANCED.name)
+            }.getOrDefault(TtsEngineType.ANDROID_ENHANCED),
+            ttsAutoRead = prefs[keyTtsAutoRead] ?: false,
+            ttsSkipCode = prefs[keyTtsSkipCode] ?: true,
+            ttsSpeechRate = prefs[keyTtsRate] ?: 1.0f,
+            ttsPitch = prefs[keyTtsPitch] ?: 1.0f,
+            ttsSystemVoiceName = prefs[keyTtsSysVoice].orEmpty(),
+            ttsApiBaseUrl = prefs[keyTtsApiBase] ?: "https://api.siliconflow.cn/v1",
+            ttsApiModel = prefs[keyTtsApiModel] ?: "FunAudioLLM/CosyVoice2-0.5B",
+            ttsApiVoice = prefs[keyTtsApiVoice] ?: "FunAudioLLM/CosyVoice2-0.5B:anna",
+            ttsApiKeyHint = prefs[keyTtsApiKeyHint].orEmpty()
         )
     }
 
@@ -61,6 +97,41 @@ class PreferencesStore(private val context: Context) {
         context.dataStore.edit {
             if (id == null) it.remove(keyLastConversationId)
             else it[keyLastConversationId] = id
+        }
+    }
+
+    suspend fun setTtsEngine(engine: TtsEngineType) {
+        context.dataStore.edit { it[keyTtsEngine] = engine.name }
+    }
+
+    suspend fun setTtsAutoRead(enabled: Boolean) {
+        context.dataStore.edit { it[keyTtsAutoRead] = enabled }
+    }
+
+    suspend fun setTtsSkipCode(skip: Boolean) {
+        context.dataStore.edit { it[keyTtsSkipCode] = skip }
+    }
+
+    suspend fun setTtsRate(rate: Float) {
+        context.dataStore.edit { it[keyTtsRate] = rate }
+    }
+
+    suspend fun setTtsPitch(pitch: Float) {
+        context.dataStore.edit { it[keyTtsPitch] = pitch }
+    }
+
+    suspend fun setTtsSystemVoice(voiceName: String) {
+        context.dataStore.edit { it[keyTtsSysVoice] = voiceName }
+    }
+
+    suspend fun setTtsApiConfig(baseUrl: String, model: String, voice: String, keyHint: String?) {
+        context.dataStore.edit {
+            it[keyTtsApiBase] = baseUrl.trim()
+            it[keyTtsApiModel] = model.trim()
+            it[keyTtsApiVoice] = voice.trim()
+            if (keyHint != null) {
+                it[keyTtsApiKeyHint] = keyHint
+            }
         }
     }
 }

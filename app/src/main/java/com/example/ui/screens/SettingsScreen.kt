@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,25 +13,34 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -45,15 +56,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.AppPreferences
+import com.example.tts.TtsEngineType
+import com.example.tts.TtsPresets
+import com.example.tts.TtsUiState
+import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.ThemeMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     preferences: AppPreferences,
+    ttsState: TtsUiState,
+    hasActiveProviderKey: Boolean,
     conversationCount: Int,
     videoCount: Int,
     onBack: () -> Unit,
@@ -61,6 +80,16 @@ fun SettingsScreen(
     onStreamingChange: (Boolean) -> Unit,
     onShowReasoningChange: (Boolean) -> Unit,
     onSaveSystemPrompt: (String) -> Unit,
+    onTtsEngineChange: (TtsEngineType) -> Unit,
+    onTtsAutoReadChange: (Boolean) -> Unit,
+    onTtsSkipCodeChange: (Boolean) -> Unit,
+    onTtsRateChange: (Float) -> Unit,
+    onTtsPitchChange: (Float) -> Unit,
+    onTtsSystemVoiceChange: (String) -> Unit,
+    onSaveTtsApiConfig: (baseUrl: String, model: String, voice: String, newKey: String) -> Unit,
+    onReuseActiveKeyForTts: () -> Unit,
+    onPreviewVoice: () -> Unit,
+    onStopVoice: () -> Unit,
     onClearAllHistory: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -68,6 +97,11 @@ fun SettingsScreen(
     var systemPrompt by remember(preferences.globalSystemPrompt) {
         mutableStateOf(preferences.globalSystemPrompt)
     }
+    var ttsBaseUrl by remember(preferences.ttsApiBaseUrl) { mutableStateOf(preferences.ttsApiBaseUrl) }
+    var ttsModel by remember(preferences.ttsApiModel) { mutableStateOf(preferences.ttsApiModel) }
+    var ttsVoice by remember(preferences.ttsApiVoice) { mutableStateOf(preferences.ttsApiVoice) }
+    var ttsApiKey by remember { mutableStateOf("") }
+    var showTtsKey by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -118,6 +152,260 @@ fun SettingsScreen(
                                     onClick = { onThemeChange(mode) },
                                     label = { Text(mode.label) }
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Natural Voice Readout (TTS) Card
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.testTag("tts_settings_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.VolumeUp,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "自然语音播报 (TTS)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    if (ttsState.isSpeaking || ttsState.isSynthesizing) onStopVoice()
+                                    else onPreviewVoice()
+                                },
+                                modifier = Modifier.testTag("tts_preview_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (ttsState.isSpeaking || ttsState.isSynthesizing)
+                                        Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (ttsState.isSpeaking) "停止" else "试听")
+                            }
+                        }
+
+                        Text(
+                            text = "已内置智能文本净化引擎：自动过滤 Markdown 星号/井号、URL 链接和标点符号，不念“逗号/句号”，并对长句进行自然分句停顿。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TtsEngineType.entries.forEach { engine ->
+                                FilterChip(
+                                    selected = preferences.ttsEngine == engine,
+                                    onClick = { onTtsEngineChange(engine) },
+                                    label = { Text(engine.displayName) }
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("自动朗读 AI 新回复", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "回复完成后自动净化文本并流畅播报",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = preferences.ttsAutoRead,
+                                onCheckedChange = onTtsAutoReadChange
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("跳过代码块内容", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "遇到代码仅提示“请在屏幕查看”，不念括号和符号",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = preferences.ttsSkipCode,
+                                onCheckedChange = onTtsSkipCodeChange
+                            )
+                        }
+
+                        Text(
+                            text = "语速：${String.format("%.2f", preferences.ttsSpeechRate)}x",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Slider(
+                            value = preferences.ttsSpeechRate,
+                            onValueChange = onTtsRateChange,
+                            valueRange = 0.7f..1.5f
+                        )
+
+                        AnimatedVisibility(visible = preferences.ttsEngine == TtsEngineType.ANDROID_ENHANCED) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "音调：${String.format("%.2f", preferences.ttsPitch)}x",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Slider(
+                                    value = preferences.ttsPitch,
+                                    onValueChange = onTtsPitchChange,
+                                    valueRange = 0.8f..1.2f
+                                )
+                                if (ttsState.availableVoices.isNotEmpty()) {
+                                    Text(
+                                        text = "选择本机人声音色（已优先排布自然音色）",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        FilterChip(
+                                            selected = preferences.ttsSystemVoiceName.isBlank(),
+                                            onClick = { onTtsSystemVoiceChange("") },
+                                            label = { Text("自动优选") }
+                                        )
+                                        ttsState.availableVoices.forEach { voice ->
+                                            FilterChip(
+                                                selected = preferences.ttsSystemVoiceName == voice.name,
+                                                onClick = { onTtsSystemVoiceChange(voice.name) },
+                                                label = { Text(voice.label) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(visible = preferences.ttsEngine == TtsEngineType.OPENAI_COMPATIBLE) {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                Text(
+                                    text = "开源神经语音预设（/v1/audio/speech）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    TtsPresets.ALL.forEach { preset ->
+                                        FilterChip(
+                                            selected = ttsModel == preset.model && ttsBaseUrl == preset.baseUrl,
+                                            onClick = {
+                                                ttsBaseUrl = preset.baseUrl
+                                                ttsModel = preset.model
+                                                ttsVoice = preset.voice
+                                            },
+                                            label = { Text(preset.name) }
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = ttsBaseUrl,
+                                    onValueChange = { ttsBaseUrl = it },
+                                    label = { Text("语音接口地址 (Base URL)") },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = ttsModel,
+                                    onValueChange = { ttsModel = it },
+                                    label = { Text("语音模型 ID") },
+                                    placeholder = { Text("FunAudioLLM/CosyVoice2-0.5B / kokoro / tts-1") },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = ttsVoice,
+                                    onValueChange = { ttsVoice = it },
+                                    label = { Text("音色名称 (Voice)") },
+                                    placeholder = { Text("zf_xiaobei / anna / nova") },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = ttsApiKey,
+                                    onValueChange = { ttsApiKey = it },
+                                    label = {
+                                        Text(
+                                            if (preferences.ttsApiKeyHint.isNotBlank())
+                                                "语音 API Key（已保存：${preferences.ttsApiKeyHint}）"
+                                            else "语音 API Key（局域网开源可留空）"
+                                        )
+                                    },
+                                    singleLine = true,
+                                    visualTransformation = if (showTtsKey) VisualTransformation.None
+                                    else PasswordVisualTransformation(),
+                                    trailingIcon = {
+                                        IconButton(onClick = { showTtsKey = !showTtsKey }) {
+                                            Icon(
+                                                imageVector = if (showTtsKey) Icons.Rounded.VisibilityOff
+                                                else Icons.Rounded.Visibility,
+                                                contentDescription = stringResource(R.string.desc_toggle_key_visibility)
+                                            )
+                                        }
+                                    },
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (hasActiveProviderKey) {
+                                        OutlinedButton(
+                                            onClick = onReuseActiveKeyForTts,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("复用对话 Key")
+                                        }
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onSaveTtsApiConfig(ttsBaseUrl, ttsModel, ttsVoice, ttsApiKey)
+                                            ttsApiKey = ""
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("保存语音接口")
+                                    }
+                                }
                             }
                         }
                     }

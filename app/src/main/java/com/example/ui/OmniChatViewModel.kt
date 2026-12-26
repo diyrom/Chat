@@ -16,11 +16,15 @@ import com.example.data.model.AttachmentType
 import com.example.data.model.ChatAttachment
 import com.example.data.model.ProviderConfig
 import com.example.data.model.VideoTaskStatus
+import com.example.data.model.maskApiKey
 import com.example.data.remote.AiApiClient
 import com.example.data.remote.ConnectionTestResult
 import com.example.data.remote.StreamEvent
 import com.example.data.remote.VideoApiClient
 import com.example.data.repository.ChatRepository
+import com.example.tts.TtsEngineType
+import com.example.tts.TtsManager
+import com.example.tts.TtsUiState
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -68,14 +72,21 @@ data class MainUiState(
 
 class OmniChatViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
+    private val keyVault = KeyVault(application)
     private val repository = ChatRepository(
         providerDao = db.providerDao(),
         conversationDao = db.conversationDao(),
         messageDao = db.messageDao(),
         videoTaskDao = db.videoTaskDao(),
-        keyVault = KeyVault(application),
+        keyVault = keyVault,
         preferencesStore = PreferencesStore(application)
     )
+
+    val ttsManager = TtsManager(
+        context = application,
+        onError = { msg -> showToast(msg) }
+    )
+    val ttsState: StateFlow<TtsUiState> = ttsManager.state
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -527,6 +538,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 streamingJob = null
+
+                // Auto-read finished assistant message when enabled
+                val prefsAfter = _uiState.value.preferences
+                if (prefsAfter.ttsAutoRead && errorMsg == null && parsedContent.isNotBlank()) {
+                    speakMessage(assistantMsgId, parsedContent)
+                }
             }
         }
     }
@@ -777,6 +794,94 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // Voice Readout (TTS) Actions
+    fun speakMessage(messageId: String, text: String) {
+        val prefs = _uiState.value.preferences
+        val ttsKey = keyVault.getKey(TTS_KEY_ID)
+        ttsManager.speak(
+            messageId = messageId,
+            rawText = text,
+            engineType = prefs.ttsEngine,
+            skipCodeBlocks = prefs.ttsSkipCode,
+            speechRate = prefs.ttsSpeechRate,
+            pitch = prefs.ttsPitch,
+            systemVoiceName = prefs.ttsSystemVoiceName,
+            apiBaseUrl = prefs.ttsApiBaseUrl,
+            apiKey = ttsKey,
+            apiModel = prefs.ttsApiModel,
+            apiVoice = prefs.ttsApiVoice
+        )
+    }
+
+    fun previewVoice(sampleText: String = "你好，我是 OmniChat 语音助手。这段话不会念出任何逗号、句号或标点符号，听起来会更加自然流畅。") {
+        speakMessage("preview_sample", sampleText)
+    }
+
+    fun stopSpeaking() {
+        ttsManager.stop()
+    }
+
+    fun updateTtsEngine(engine: TtsEngineType) {
+        viewModelScope.launch { repository.preferencesStore.setTtsEngine(engine) }
+    }
+
+    fun updateTtsAutoRead(enabled: Boolean) {
+        viewModelScope.launch { repository.preferencesStore.setTtsAutoRead(enabled) }
+    }
+
+    fun updateTtsSkipCode(skip: Boolean) {
+        viewModelScope.launch { repository.preferencesStore.setTtsSkipCode(skip) }
+    }
+
+    fun updateTtsRate(rate: Float) {
+        viewModelScope.launch { repository.preferencesStore.setTtsRate(rate) }
+    }
+
+    fun updateTtsPitch(pitch: Float) {
+        viewModelScope.launch { repository.preferencesStore.setTtsPitch(pitch) }
+    }
+
+    fun updateTtsSystemVoice(voiceName: String) {
+        viewModelScope.launch { repository.preferencesStore.setTtsSystemVoice(voiceName) }
+    }
+
+    fun saveTtsApiConfig(baseUrl: String, model: String, voice: String, newApiKey: String) {
+        viewModelScope.launch {
+            val hint = if (newApiKey.isNotBlank()) {
+                keyVault.saveKey(TTS_KEY_ID, newApiKey.trim())
+                maskApiKey(newApiKey.trim())
+            } else {
+                null
+            }
+            repository.preferencesStore.setTtsApiConfig(baseUrl, model, voice, hint)
+            showToast("开源语音接口配置已保存")
+        }
+    }
+
+    fun reuseActiveProviderKeyForTts() {
+        val active = _uiState.value.activeProvider
+        if (active == null || active.apiKey.isBlank()) {
+            showToast("当前对话接口未填写 API Key")
+            return
+        }
+        viewModelScope.launch {
+            keyVault.saveKey(TTS_KEY_ID, active.apiKey)
+            val prefs = _uiState.value.preferences
+            repository.preferencesStore.setTtsApiConfig(
+                baseUrl = active.baseUrl,
+                model = prefs.ttsApiModel,
+                voice = prefs.ttsApiVoice,
+                keyHint = maskApiKey(active.apiKey)
+            )
+            showToast("已复用「${active.name}」的接口地址与 Key")
+        }
+    }
+
+    override fun onCleared() {
+        ttsManager.release()
+        super.onCleared()
+    }
+
     private fun splitThinkTags(raw: String): Pair<String, String> {
         val start = raw.indexOf("<think>")
         if (start == -1) return "" to raw
@@ -790,5 +895,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val rest = (raw.substring(0, start) + raw.substring(end + 8)).trim()
             thinking to rest
         }
+    }
+
+    companion object {
+        private const val TTS_KEY_ID = "tts_custom_api_key"
     }
 }

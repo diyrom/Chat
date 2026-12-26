@@ -16,4 +16,6 @@
     <string name="desc_video_preview">视频预览</string>
     <string name="desc_attachment_image">图片附件</string>
     <string name="desc_remove_attachment">移除附件</string>
+    <string name="desc_speak">朗读消息</string>
+    <string name="desc_stop_speak">停止朗读</string>
 </resources>

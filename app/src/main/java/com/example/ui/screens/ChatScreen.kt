@@ -115,6 +115,10 @@ import com.example.data.local.VideoTaskEntity
 import com.example.data.model.AttachmentType
 import com.example.data.model.ChatAttachment
 import com.example.data.model.formatFileSize
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material3.CircularProgressIndicator
+import com.example.tts.TtsUiState
 import com.example.ui.AppScreen
 import com.example.ui.ComposerMode
 import com.example.ui.MainUiState
@@ -137,6 +141,7 @@ import java.io.File
 @Composable
 fun ChatScreen(
     state: MainUiState,
+    ttsState: TtsUiState,
     onNavigate: (AppScreen) -> Unit,
     onNewChat: () -> Unit,
     onSelectConversation: (String) -> Unit,
@@ -152,7 +157,9 @@ fun ChatScreen(
     onStopStreaming: () -> Unit,
     onRegenerateMessage: (MessageEntity) -> Unit,
     onDeleteMessage: (String) -> Unit,
-    onDeleteVideoTask: (String) -> Unit
+    onDeleteVideoTask: (String) -> Unit,
+    onSpeakMessage: (String, String) -> Unit,
+    onStopSpeaking: () -> Unit
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -444,15 +451,20 @@ fun ChatScreen(
                                         onAttachmentClick = { previewAttachment = it }
                                     )
                                 } else {
+                                    val isThisSpeaking = ttsState.activeMessageId == msg.id && ttsState.isSpeaking
+                                    val isThisSynth = ttsState.activeMessageId == msg.id && ttsState.isSynthesizing
                                     AssistantMessageItem(
                                         message = msg,
                                         displayText = displayText,
                                         displayReasoning = displayReasoning,
                                         showReasoning = state.preferences.showReasoning,
                                         isStreaming = isThisStreaming,
+                                        isSpeaking = isThisSpeaking,
+                                        isSynthesizingVoice = isThisSynth,
                                         linkedVideoTask = linkedVideo,
                                         onPlayVideo = { activeVideoPlayer = it },
                                         onDeleteVideo = onDeleteVideoTask,
+                                        onSpeakToggle = { onSpeakMessage(msg.id, displayText) },
                                         onRegenerate = { onRegenerateMessage(msg) },
                                         onDelete = { onDeleteMessage(msg.id) }
                                     )
@@ -460,6 +472,17 @@ fun ChatScreen(
                             }
                         }
                     }
+                }
+
+                AnimatedVisibility(visible = ttsState.isSpeaking || ttsState.isSynthesizing) {
+                    VoicePlaybackBar(
+                        statusText = ttsState.currentStatusText.ifBlank {
+                            if (ttsState.isSynthesizing) "正在准备语音..." else "正在自然朗读..."
+                        },
+                        isSynthesizing = ttsState.isSynthesizing,
+                        onOpenSettings = { onNavigate(AppScreen.SETTINGS) },
+                        onStop = onStopSpeaking
+                    )
                 }
 
                 if (state.isImportingAttachment) {
@@ -962,9 +985,12 @@ private fun AssistantMessageItem(
     displayReasoning: String,
     showReasoning: Boolean,
     isStreaming: Boolean,
+    isSpeaking: Boolean,
+    isSynthesizingVoice: Boolean,
     linkedVideoTask: VideoTaskEntity?,
     onPlayVideo: (VideoTaskEntity) -> Unit,
     onDeleteVideo: (String) -> Unit,
+    onSpeakToggle: () -> Unit,
     onRegenerate: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1059,6 +1085,30 @@ private fun AssistantMessageItem(
         if (!isStreaming && displayText.isNotBlank()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
+                    onClick = onSpeakToggle,
+                    modifier = Modifier.testTag("message_speak_button")
+                ) {
+                    when {
+                        isSynthesizingVoice -> CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        isSpeaking -> Icon(
+                            imageVector = Icons.Rounded.StopCircle,
+                            contentDescription = stringResource(R.string.desc_stop_speak),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        else -> Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = stringResource(R.string.desc_speak),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                IconButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(displayText))
                         copied = true
@@ -1087,6 +1137,73 @@ private fun AssistantMessageItem(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoicePlaybackBar(
+    statusText: String,
+    isSynthesizing: Boolean,
+    onOpenSettings: () -> Unit,
+    onStop: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+        tonalElevation = 2.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (isSynthesizing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = statusText,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onOpenSettings) {
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = "语音设置",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            IconButton(
+                onClick = onStop,
+                modifier = Modifier.testTag("voice_bar_stop_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.StopCircle,
+                    contentDescription = stringResource(R.string.desc_stop_speak),
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }

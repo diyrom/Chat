@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(state.toastMessage) {
@@ -60,6 +61,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                 when (screen) {
                     AppScreen.CHAT -> ChatScreen(
                         state = state,
+                        ttsState = ttsState,
                         onNavigate = viewModel::navigateTo,
                         onNewChat = viewModel::startNewChat,
                         onSelectConversation = viewModel::selectConversation,
@@ -75,7 +77,9 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onStopStreaming = viewModel::stopStreaming,
                         onRegenerateMessage = viewModel::regenerateMessage,
                         onDeleteMessage = viewModel::deleteMessage,
-                        onDeleteVideoTask = viewModel::deleteVideoTask
+                        onDeleteVideoTask = viewModel::deleteVideoTask,
+                        onSpeakMessage = viewModel::speakMessage,
+                        onStopSpeaking = viewModel::stopSpeaking
                     )
 
                     AppScreen.PROVIDERS -> ProvidersScreen(
@@ -100,6 +104,8 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
 
                     AppScreen.SETTINGS -> SettingsScreen(
                         preferences = state.preferences,
+                        ttsState = ttsState,
+                        hasActiveProviderKey = state.activeProvider?.apiKey?.isNotBlank() == true,
                         conversationCount = state.conversations.size,
                         videoCount = state.videoTasks.size,
                         onBack = { viewModel.navigateTo(AppScreen.CHAT) },
@@ -107,6 +113,16 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onStreamingChange = viewModel::updateStreamingEnabled,
                         onShowReasoningChange = viewModel::updateShowReasoning,
                         onSaveSystemPrompt = viewModel::updateGlobalSystemPrompt,
+                        onTtsEngineChange = viewModel::updateTtsEngine,
+                        onTtsAutoReadChange = viewModel::updateTtsAutoRead,
+                        onTtsSkipCodeChange = viewModel::updateTtsSkipCode,
+                        onTtsRateChange = viewModel::updateTtsRate,
+                        onTtsPitchChange = viewModel::updateTtsPitch,
+                        onTtsSystemVoiceChange = viewModel::updateTtsSystemVoice,
+                        onSaveTtsApiConfig = viewModel::saveTtsApiConfig,
+                        onReuseActiveKeyForTts = viewModel::reuseActiveProviderKeyForTts,
+                        onPreviewVoice = { viewModel.previewVoice() },
+                        onStopVoice = viewModel::stopSpeaking,
                         onClearAllHistory = viewModel::clearAllHistory
                     )
                 }
