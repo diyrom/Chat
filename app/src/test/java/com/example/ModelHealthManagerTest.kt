@@ -89,6 +89,11 @@ class ModelHealthManagerTest {
         // 401 bad API key should NOT freeze the model
         assertNull(mgr.recordFailure("p1", "gemini-2.5-flash", "API Key 无效或未授权 (401)"))
 
+        // 403 model/region forbidden SHOULD freeze the model so auto-route skips it
+        val forbidden = mgr.recordFailure("p1", "restricted-model", "无权限访问 (403)")
+        assertNotNull(forbidden)
+        assertEquals(ModelHealthStatus.COOLDOWN, forbidden!!.status(now))
+
         // 404 ladder: 30m -> 6h -> 7d (小黑屋)
         assertEquals(30 * ModelHealthManager.MINUTE_MS, mgr.recordFailure("p1", "bad-model", "模型不存在 (404)")!!.lastCooldownDurationMs)
         assertEquals(6 * ModelHealthManager.HOUR_MS, mgr.recordFailure("p1", "bad-model", "404")!!.lastCooldownDurationMs)

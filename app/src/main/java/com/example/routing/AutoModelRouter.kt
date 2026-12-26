@@ -197,19 +197,31 @@ object AutoModelRouter {
         return RouteTaskType.GENERAL_CHAT
     }
 
+    fun extractModelId(modelUsed: String): String {
+        val raw = modelUsed.trim()
+        if (raw.isEmpty()) return ""
+        return if (raw.contains("→")) raw.substringAfterLast("→").trim() else raw
+    }
+
     fun rankCandidates(
         taskType: RouteTaskType,
         providers: List<ProviderConfig>,
         activeProviderId: String? = null,
         healthRecords: Map<String, ModelHealthRecord> = emptyMap(),
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        excludedKeys: Set<String> = emptySet(),
+        excludedProviderIds: Set<String> = emptySet(),
+        maxCount: Int = 8
     ): List<RouteCandidate> {
-        val readyProviders = providers.filter { it.hasKeyOrLocal }
+        val readyProviders = providers.filter {
+            it.hasKeyOrLocal && it.id !in excludedProviderIds
+        }
         if (readyProviders.isEmpty()) return emptyList()
 
         if (taskType == RouteTaskType.VIDEO_GEN) {
             return readyProviders
                 .filter { it.supportsVideo }
+                .filterNot { ModelHealthManager.makeKey(it.id, it.videoModel) in excludedKeys }
                 .map { provider ->
                     val score = 100 + (if (provider.id == activeProviderId) 10 else 0)
                     RouteCandidate(
@@ -230,6 +242,8 @@ object AutoModelRouter {
                     .filter { it.isNotBlank() }
                     .distinct()
                 allModels.filter { isImageGenModel(it) }.forEach { model ->
+                    val key = ModelHealthManager.makeKey(provider.id, model)
+                    if (key in excludedKeys) return@forEach
                     val score = scoreImageModel(model) + (if (provider.id == activeProviderId) 5 else 0)
                     found.add(
                         RouteCandidate(
@@ -258,7 +272,9 @@ object AutoModelRouter {
             val pool = if (chatModels.isNotEmpty()) chatModels else allModels
 
             pool.forEach { model ->
-                val health = healthRecords[ModelHealthManager.makeKey(provider.id, model)]
+                val key = ModelHealthManager.makeKey(provider.id, model)
+                if (key in excludedKeys) return@forEach
+                val health = healthRecords[key]
                 val status = health?.status(nowMs) ?: ModelHealthStatus.HEALTHY
                 // Skip models currently frozen in cooldown or 小黑屋
                 if (status == ModelHealthStatus.COOLDOWN || status == ModelHealthStatus.QUARANTINED) {
@@ -288,7 +304,7 @@ object AutoModelRouter {
         } else {
             recheckCandidates.sortedByDescending { it.score }
         }
-        return diversifyTopCandidates(combined, maxCount = 5)
+        return diversifyTopCandidates(combined, maxCount = maxCount)
     }
 
     /**
@@ -454,18 +470,44 @@ object AutoModelRouter {
         }
     }
 
+    fun isAuthError(errorMessage: String): Boolean {
+        val m = errorMessage.lowercase()
+        return m.contains("401") ||
+            m.contains("未授权") ||
+            m.contains("unauthorized") ||
+            m.contains("invalid_api_key") ||
+            m.contains("api key 无效") ||
+            m.contains("authentication")
+    }
+
     fun isFallbackableError(errorMessage: String): Boolean {
         val m = errorMessage.lowercase()
-        return m.contains("404") ||
+        return m.contains("401") ||
+            m.contains("403") ||
+            m.contains("404") ||
+            m.contains("400") ||
             m.contains("429") ||
             m.contains("500") ||
             m.contains("502") ||
             m.contains("503") ||
             m.contains("504") ||
+            m.contains("未授权") ||
+            m.contains("无效") ||
+            m.contains("权限") ||
+            m.contains("受限") ||
+            m.contains("地区") ||
+            m.contains("不支持") ||
             m.contains("不存在") ||
             m.contains("频繁") ||
             m.contains("余额") ||
             m.contains("配额") ||
+            m.contains("unauthorized") ||
+            m.contains("forbidden") ||
+            m.contains("permission") ||
+            m.contains("invalid_api_key") ||
+            m.contains("authentication") ||
+            m.contains("unsupported") ||
+            m.contains("does not support") ||
             m.contains("quota") ||
             m.contains("rate limit") ||
             m.contains("not found") ||

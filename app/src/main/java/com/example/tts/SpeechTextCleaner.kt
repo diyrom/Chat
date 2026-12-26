@@ -136,6 +136,66 @@ object SpeechTextCleaner {
         return result
     }
 
+    /**
+     * Cleans Markdown/code/URLs/symbols while KEEPING natural prosody punctuation (，。！？)
+     * so neural voices (Gemini TTS, CosyVoice2, Kokoro, Fish Speech, OpenAI) render authentic
+     * human breathing, questioning rise, and warm sentence cadence.
+     */
+    fun toNaturalText(
+        raw: String,
+        skipCodeBlocks: Boolean = true
+    ): String {
+        val cleaned = cleanForSpeech(raw, skipCodeBlocks)
+        if (cleaned.isBlank()) return ""
+        return cleaned
+            .split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && containsSpeakableChar(it) }
+            .joinToString("\n") { line ->
+                val last = line.last()
+                if (last in setOf('。', '！', '？', '!', '?', '；', ';')) line else "$line。"
+            }
+            .replace(Regex("。+"), "。")
+            .trim()
+    }
+
+    /**
+     * Groups text by full sentences (not every comma) for Android TextToSpeech so modern
+     * sentence-level engines produce much smoother, less choppy intonation.
+     */
+    fun toSentenceSegments(
+        raw: String,
+        skipCodeBlocks: Boolean = true
+    ): List<SpeechSegment> {
+        val cleaned = cleanForSpeech(raw, skipCodeBlocks)
+        if (cleaned.isBlank()) return emptyList()
+        val result = mutableListOf<SpeechSegment>()
+        val sentences = SENTENCE_SPLIT_REGEX.split(cleaned)
+        for (sentence in sentences) {
+            val s = sentence.trim()
+                .replace(Regex("[，,、：:]+"), "，")
+                .trim('，', ',', '、', '：', ':', ' ')
+            if (s.isEmpty() || !containsSpeakableChar(s)) continue
+            if (s.length <= 220) {
+                result.add(SpeechSegment(s, 180L))
+            } else {
+                var start = 0
+                while (start < s.length) {
+                    val maxEnd = (start + 200).coerceAtMost(s.length)
+                    val cut = if (maxEnd < s.length) {
+                        s.lastIndexOf('，', maxEnd).takeIf { it > start + 40 } ?: maxEnd
+                    } else maxEnd
+                    val chunk = s.substring(start, cut).trim('，', ' ')
+                    if (chunk.isNotEmpty() && containsSpeakableChar(chunk)) {
+                        result.add(SpeechSegment(chunk, if (cut == s.length) 180L else 60L))
+                    }
+                    start = if (cut < s.length && s[cut] == '，') cut + 1 else cut
+                }
+            }
+        }
+        return result
+    }
+
     private fun stripAllEdgePunctuation(text: String): String {
         return text
             .replace(Regex("[，,、。！？!?;；:：\\.]+"), " ")

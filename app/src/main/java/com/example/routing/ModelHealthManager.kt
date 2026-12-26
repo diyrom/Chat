@@ -262,12 +262,16 @@ class ModelHealthManager(
         }
 
         /**
-         * Avoid blaming a specific model when the error is a user auth/network typo (e.g. 401 bad key).
+         * Avoid blaming a specific model when the error is a user auth typo (e.g. 401 bad key).
+         * 403 permission/region/tier restrictions DO vary per model and are eligible for cooldown.
          */
         fun shouldRecordFailure(errorMessage: String): Boolean {
             val m = errorMessage.lowercase()
-            if (m.contains("401") || m.contains("api key 无效") || m.contains("未授权")) return false
+            if (m.contains("401") || m.contains("api key 无效") || m.contains("未授权") || m.contains("unauthorized")) {
+                return false
+            }
             return isNotFoundError(m) ||
+                m.contains("403") || m.contains("forbidden") || m.contains("权限") || m.contains("受限") ||
                 m.contains("429") ||
                 m.contains("500") || m.contains("502") || m.contains("503") || m.contains("504") ||
                 m.contains("频繁") || m.contains("余额") || m.contains("配额") ||

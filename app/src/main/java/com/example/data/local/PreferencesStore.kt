@@ -36,7 +36,9 @@ data class AppPreferences(
     val ttsApiBaseUrl: String = "https://api.siliconflow.cn/v1",
     val ttsApiModel: String = "FunAudioLLM/CosyVoice2-0.5B",
     val ttsApiVoice: String = "FunAudioLLM/CosyVoice2-0.5B:anna",
-    val ttsApiKeyHint: String = ""
+    val ttsApiKeyHint: String = "",
+    val ttsGeminiVoice: String = "Aoede",
+    val ttsToneStyle: String = "NATURAL"
 )
 
 class PreferencesStore(private val context: Context) {
@@ -59,6 +61,8 @@ class PreferencesStore(private val context: Context) {
     private val keyTtsApiModel = stringPreferencesKey("tts_api_model")
     private val keyTtsApiVoice = stringPreferencesKey("tts_api_voice")
     private val keyTtsApiKeyHint = stringPreferencesKey("tts_api_key_hint")
+    private val keyTtsGeminiVoice = stringPreferencesKey("tts_gemini_voice")
+    private val keyTtsToneStyle = stringPreferencesKey("tts_tone_style")
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
         AppPreferences(
@@ -84,7 +88,9 @@ class PreferencesStore(private val context: Context) {
             ttsApiBaseUrl = prefs[keyTtsApiBase] ?: "https://api.siliconflow.cn/v1",
             ttsApiModel = prefs[keyTtsApiModel] ?: "FunAudioLLM/CosyVoice2-0.5B",
             ttsApiVoice = prefs[keyTtsApiVoice] ?: "FunAudioLLM/CosyVoice2-0.5B:anna",
-            ttsApiKeyHint = prefs[keyTtsApiKeyHint].orEmpty()
+            ttsApiKeyHint = prefs[keyTtsApiKeyHint].orEmpty(),
+            ttsGeminiVoice = prefs[keyTtsGeminiVoice] ?: "Aoede",
+            ttsToneStyle = prefs[keyTtsToneStyle] ?: "NATURAL"
         )
     }
 
@@ -145,6 +151,14 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setTtsSystemVoice(voiceName: String) {
         context.dataStore.edit { it[keyTtsSysVoice] = voiceName }
+    }
+
+    suspend fun setTtsGeminiVoice(voiceName: String) {
+        context.dataStore.edit { it[keyTtsGeminiVoice] = voiceName }
+    }
+
+    suspend fun setTtsToneStyle(styleId: String) {
+        context.dataStore.edit { it[keyTtsToneStyle] = styleId }
     }
 
     suspend fun setTtsApiConfig(baseUrl: String, model: String, voice: String, keyHint: String?) {

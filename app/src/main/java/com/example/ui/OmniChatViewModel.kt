@@ -37,8 +37,11 @@ import com.example.routing.ModelHealthStatus
 import com.example.routing.RecheckInterval
 import com.example.routing.RouteCandidate
 import com.example.routing.RouteTaskType
+import com.example.data.model.ApiProtocol
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsManager
+import com.example.tts.TtsPresets
+import com.example.tts.TtsToneStyle
 import com.example.tts.TtsUiState
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
@@ -119,6 +122,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private var streamingJob: Job? = null
     private val pollingJobs = mutableMapOf<String, Job>()
     private var didAutoRecheckThisSession = false
+    // Tracks failed provider::model pairs per conversation so Retry always advances to the next model
+    private val failedKeysByConversation = mutableMapOf<String, MutableSet<String>>()
+    // Tracks providers whose API key returned 401 during this session (cleared when provider is edited/saved)
+    private val authFailedProviderIds = mutableSetOf<String>()
+    private val failedVideoProviderIds = mutableSetOf<String>()
 
     init {
         observeState()
@@ -286,6 +294,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     fun saveProvider(config: ProviderConfig, onSaved: (() -> Unit)? = null) {
         viewModelScope.launch {
             val saved = repository.saveProvider(config)
+            // Reset auth/failure exclusions after the user edits/updates this provider's key or URL
+            authFailedProviderIds.remove(saved.id)
+            failedVideoProviderIds.remove(saved.id)
+            failedKeysByConversation.values.forEach { set ->
+                set.removeAll { it.startsWith("${saved.id}::") }
+            }
             _uiState.update {
                 if (saved.isActive) it.copy(activeProvider = saved, activeModel = saved.defaultModel)
                 else it
@@ -299,6 +313,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.deleteProvider(id)
             healthManager.removeProviderRecords(id)
+            authFailedProviderIds.remove(id)
+            failedVideoProviderIds.remove(id)
+            failedKeysByConversation.values.forEach { set ->
+                set.removeAll { it.startsWith("${id}::") }
+            }
             showToast("已删除接口配置")
         }
     }
@@ -540,8 +559,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 taskType = routingTask,
                 providers = readyProviders,
                 activeProviderId = state.activeProvider?.id,
-                healthRecords = state.healthRecords
-            )
+                healthRecords = state.healthRecords,
+                excludedProviderIds = authFailedProviderIds
+            ).ifEmpty {
+                AutoModelRouter.rankCandidates(
+                    taskType = routingTask,
+                    providers = readyProviders,
+                    activeProviderId = state.activeProvider?.id,
+                    healthRecords = state.healthRecords
+                )
+            }
             if (candidates.isEmpty()) {
                 showToast("可用模型均在冷冻/小黑屋中，请打开「模型健康」复检或释放")
                 return
@@ -633,30 +660,138 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         val convId = state.currentConversationId ?: return
 
         viewModelScope.launch {
-            if (message.role == "assistant") {
-                repository.deleteMessagesFrom(convId, message.timestamp)
+            val readyProviders = state.providers.filter { it.hasKeyOrLocal }
+            if (readyProviders.isEmpty()) {
+                showToast("请先配置至少一个可用的 AI 接口")
+                return@launch
             }
-            delay(50)
-            if (state.preferences.autoRouteEnabled) {
-                val readyProviders = state.providers.filter { it.hasKeyOrLocal }
-                val lastUser = repository.getMessagesOnce(convId).lastOrNull { it.role == "user" }
-                val lastAttachments = ChatAttachment.listFromJson(lastUser?.attachmentsJson)
-                val task = AutoModelRouter.classifyIntent(
-                    prompt = lastUser?.content.orEmpty(),
-                    attachments = lastAttachments,
-                    isVideoMode = false
-                ).let { if (it == RouteTaskType.IMAGE_GEN || it == RouteTaskType.VIDEO_GEN) RouteTaskType.GENERAL_CHAT else it }
-                val candidates = AutoModelRouter.rankCandidates(
-                    taskType = task,
-                    providers = readyProviders,
-                    activeProviderId = state.activeProvider?.id,
-                    healthRecords = state.healthRecords
-                )
-                if (candidates.isNotEmpty()) {
-                    runAssistantStreamWithCandidates(convId, candidates, isAutoRoute = true)
+
+            // Handle retrying a failed video generation message by rotating to the next video provider
+            val failedVideoTask = message.videoTaskId?.let { tid ->
+                state.videoTasks.firstOrNull { it.id == tid }
+            }
+            if (failedVideoTask != null && message.role == "assistant") {
+                val videoProviders = readyProviders.filter { it.supportsVideo }
+                if (videoProviders.isNotEmpty()) {
+                    failedVideoProviderIds.add(failedVideoTask.providerId)
+                    var nextVideo = videoProviders.firstOrNull { it.id !in failedVideoProviderIds }
+                    if (nextVideo == null) {
+                        failedVideoProviderIds.clear()
+                        nextVideo = videoProviders.firstOrNull { it.id != failedVideoTask.providerId }
+                            ?: videoProviders.first()
+                    }
+                    repository.deleteMessagesFrom(convId, message.timestamp)
+                    showToast("已切换至「${nextVideo.name}」重试视频生成")
+                    submitVideoFromChat(
+                        provider = nextVideo,
+                        prompt = failedVideoTask.prompt,
+                        referenceImage = null
+                    )
                     return@launch
                 }
             }
+
+            val failedModelId = AutoModelRouter.extractModelId(message.modelUsed)
+            val failedIsAuth = AutoModelRouter.isAuthError(message.content)
+            val shouldAdvanceModel = message.isError || state.preferences.autoRouteEnabled
+            val convFailedKeys = failedKeysByConversation.getOrPut(convId) { mutableSetOf() }
+
+            val convProviderId = state.conversations.firstOrNull { it.id == convId }?.providerId
+            val matchingProviders = readyProviders.filter { p ->
+                (p.id == convProviderId) ||
+                    (p.defaultModel == failedModelId || p.availableModels.contains(failedModelId))
+            }
+
+            if (shouldAdvanceModel && failedModelId.isNotBlank()) {
+                if (matchingProviders.isNotEmpty()) {
+                    matchingProviders.forEach { p ->
+                        convFailedKeys.add(ModelHealthManager.makeKey(p.id, failedModelId))
+                        if (failedIsAuth) {
+                            authFailedProviderIds.add(p.id)
+                        }
+                    }
+                } else if (state.activeProvider != null) {
+                    convFailedKeys.add(ModelHealthManager.makeKey(state.activeProvider.id, failedModelId))
+                    if (failedIsAuth) {
+                        authFailedProviderIds.add(state.activeProvider.id)
+                    }
+                }
+            }
+
+            if (message.role == "assistant") {
+                repository.deleteMessagesFrom(convId, message.timestamp)
+            }
+            delay(40)
+
+            val lastUser = repository.getMessagesOnce(convId).lastOrNull { it.role == "user" }
+            val lastAttachments = ChatAttachment.listFromJson(lastUser?.attachmentsJson)
+            val task = AutoModelRouter.classifyIntent(
+                prompt = lastUser?.content.orEmpty(),
+                attachments = lastAttachments,
+                isVideoMode = false
+            ).let {
+                if (it == RouteTaskType.IMAGE_GEN || it == RouteTaskType.VIDEO_GEN) RouteTaskType.GENERAL_CHAT else it
+            }
+
+            if (shouldAdvanceModel) {
+                var candidates = AutoModelRouter.rankCandidates(
+                    taskType = task,
+                    providers = readyProviders,
+                    activeProviderId = state.activeProvider?.id,
+                    healthRecords = state.healthRecords,
+                    excludedKeys = convFailedKeys,
+                    excludedProviderIds = authFailedProviderIds
+                )
+                // If excluding auth-failed providers left nothing, try other models excluding exact failed keys
+                if (candidates.isEmpty() && authFailedProviderIds.isNotEmpty()) {
+                    candidates = AutoModelRouter.rankCandidates(
+                        taskType = task,
+                        providers = readyProviders,
+                        activeProviderId = state.activeProvider?.id,
+                        healthRecords = state.healthRecords,
+                        excludedKeys = convFailedKeys
+                    )
+                }
+                // If every healthy candidate has been exhausted on retry, wrap around gracefully
+                if (candidates.isEmpty()) {
+                    convFailedKeys.clear()
+                    val lastKeyOnly = if (failedModelId.isNotBlank() && matchingProviders.size == 1) {
+                        setOf(ModelHealthManager.makeKey(matchingProviders.first().id, failedModelId))
+                    } else emptySet()
+                    candidates = AutoModelRouter.rankCandidates(
+                        taskType = task,
+                        providers = readyProviders,
+                        activeProviderId = state.activeProvider?.id,
+                        healthRecords = state.healthRecords,
+                        excludedKeys = lastKeyOnly
+                    ).ifEmpty {
+                        AutoModelRouter.rankCandidates(
+                            taskType = task,
+                            providers = readyProviders,
+                            activeProviderId = state.activeProvider?.id,
+                            healthRecords = state.healthRecords
+                        )
+                    }
+                    if (candidates.isNotEmpty()) {
+                        showToast("已轮询一圈可用模型，正尝试 ${candidates.first().model}")
+                    }
+                } else if (failedModelId.isNotBlank() && candidates.first().model != failedModelId) {
+                    val next = candidates.first()
+                    showToast("已切换至「${next.provider.name} · ${next.model}」重试")
+                }
+
+                if (candidates.isNotEmpty()) {
+                    runAssistantStreamWithCandidates(
+                        conversationId = convId,
+                        candidates = candidates,
+                        isAutoRoute = state.preferences.autoRouteEnabled || message.isError,
+                        allowFallbackOnError = true,
+                        isRetryAttempt = true
+                    )
+                    return@launch
+                }
+            }
+
             val provider = state.activeProvider ?: run {
                 showToast("请先配置 AI 接口")
                 return@launch
@@ -673,7 +808,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         reason = provider.name
                     )
                 ),
-                isAutoRoute = false
+                isAutoRoute = false,
+                allowFallbackOnError = false,
+                isRetryAttempt = true
             )
         }
     }
@@ -706,7 +843,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private suspend fun runAssistantStreamWithCandidates(
         conversationId: String,
         candidates: List<RouteCandidate>,
-        isAutoRoute: Boolean
+        isAutoRoute: Boolean,
+        allowFallbackOnError: Boolean = isAutoRoute,
+        isRetryAttempt: Boolean = false
     ) {
         val primary = candidates.firstOrNull() ?: return
         val history = repository.getMessagesOnce(conversationId)
@@ -716,7 +855,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         fun formatModelLabel(candidate: RouteCandidate, fallbackIndex: Int): String {
             return if (!isAutoRoute) {
                 candidate.model
-            } else if (fallbackIndex == 0) {
+            } else if (fallbackIndex == 0 && !isRetryAttempt) {
                 "自动·${candidate.taskType.badge} → ${candidate.model}"
             } else {
                 "回退·${candidate.taskType.badge} → ${candidate.model}"
@@ -754,9 +893,17 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val fallbackErrors = mutableListOf<String>()
             var cancelled = false
 
+            val skippedAuthProviders = mutableSetOf<String>()
+            val convFailedKeys = failedKeysByConversation.getOrPut(conversationId) { mutableSetOf() }
+
             try {
                 val prefs = repository.preferencesStore.preferencesFlow.first()
                 for ((index, candidate) in candidates.withIndex()) {
+                    // If this provider already failed with 401 in this chain, jump straight to another provider
+                    if (candidate.provider.id in skippedAuthProviders) {
+                        continue
+                    }
+
                     activeCandidate = candidate
                     activeLabel = formatModelLabel(candidate, index)
                     rawContentBuilder.clear()
@@ -824,29 +971,41 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
                     val currentError = errorMsg
                     val hasOutput = rawContentBuilder.isNotEmpty() || explicitReasoningBuilder.isNotEmpty()
+                    val candidateKey = ModelHealthManager.makeKey(candidate.provider.id, candidate.model)
 
-                    // Update persistent model health cooldown / 小黑屋 tracker
+                    // Update persistent model health cooldown / 小黑屋 tracker & retry exclusions
                     if (currentError == null && hasOutput) {
                         healthManager.recordSuccess(candidate.provider.id, candidate.model)
+                        convFailedKeys.remove(candidateKey)
+                        authFailedProviderIds.remove(candidate.provider.id)
                     } else if (currentError != null && !hasOutput) {
                         healthManager.recordFailure(candidate.provider.id, candidate.model, currentError)
+                        convFailedKeys.add(candidateKey)
+                        if (AutoModelRouter.isAuthError(currentError)) {
+                            authFailedProviderIds.add(candidate.provider.id)
+                            skippedAuthProviders.add(candidate.provider.id)
+                        }
                     }
 
-                    val canRetryNext = isAutoRoute &&
+                    val hasRemainingCandidate = candidates.drop(index + 1)
+                        .any { it.provider.id !in skippedAuthProviders }
+
+                    val canRetryNext = allowFallbackOnError &&
                         !hasOutput &&
                         currentError != null &&
                         AutoModelRouter.isFallbackableError(currentError) &&
-                        index < candidates.lastIndex
+                        hasRemainingCandidate
 
                     if (canRetryNext) {
                         val rec = healthManager.getRecord(candidate.provider.id, candidate.model)
-                        val hint = rec?.let {
-                            when (it.status()) {
-                                ModelHealthStatus.QUARANTINED -> "已入小黑屋${ModelHealthManager.formatDurationCompact(it.remainingMs())}"
-                                ModelHealthStatus.COOLDOWN -> "冷冻${ModelHealthManager.formatDurationCompact(it.remainingMs())}"
-                                else -> currentError.take(24)
-                            }
-                        } ?: currentError.take(24)
+                        val hint = when {
+                            AutoModelRouter.isAuthError(currentError) -> "鉴权401·已跳过该接口"
+                            rec?.status() == ModelHealthStatus.QUARANTINED ->
+                                "已入小黑屋${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
+                            rec?.status() == ModelHealthStatus.COOLDOWN ->
+                                "冷冻${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
+                            else -> currentError.take(24)
+                        }
                         fallbackErrors.add("${candidate.model} ($hint)")
                         continue
                     } else {
@@ -867,9 +1026,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 val finalContent = when {
                     errorMsg != null && parsedContent.isBlank() && fallbackErrors.isNotEmpty() -> {
                         val triedSummary = fallbackErrors.joinToString(" → ")
-                        "自动路由已尝试 ${fallbackErrors.size + 1} 个模型均失败：\n$triedSummary\n最后错误：$errorMsg"
+                        "已自动尝试 ${fallbackErrors.size + 1} 个模型均失败：\n$triedSummary\n最后错误：$errorMsg"
                     }
-                    errorMsg != null && parsedContent.isBlank() -> errorMsg!!
+                    errorMsg != null && parsedContent.isBlank() -> errorMsg
                     errorMsg != null -> "$parsedContent\n\n> 请求中断：$errorMsg"
                     parsedContent.isBlank() -> if (cancelled) "（已停止生成）" else "（未收到内容）"
                     else -> parsedContent
@@ -1175,9 +1334,29 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     // Voice Readout (TTS) Actions
+    fun findGeminiProviderForTts(): ProviderConfig? {
+        return _uiState.value.providers.firstOrNull { p ->
+            p.apiKey.isNotBlank() && (
+                p.protocol == ApiProtocol.GEMINI_NATIVE ||
+                    p.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+                )
+        }
+    }
+
+    fun findSiliconFlowProviderForTts(): ProviderConfig? {
+        return _uiState.value.providers.firstOrNull { p ->
+            p.apiKey.isNotBlank() && (
+                p.baseUrl.contains("siliconflow", ignoreCase = true) ||
+                    p.name.contains("硅基", ignoreCase = true)
+                )
+        }
+    }
+
     fun speakMessage(messageId: String, text: String) {
         val prefs = _uiState.value.preferences
         val ttsKey = keyVault.getKey(TTS_KEY_ID)
+        val geminiProvider = findGeminiProviderForTts()
+        val tone = TtsToneStyle.fromId(prefs.ttsToneStyle)
         ttsManager.speak(
             messageId = messageId,
             rawText = text,
@@ -1189,11 +1368,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             apiBaseUrl = prefs.ttsApiBaseUrl,
             apiKey = ttsKey,
             apiModel = prefs.ttsApiModel,
-            apiVoice = prefs.ttsApiVoice
+            apiVoice = prefs.ttsApiVoice,
+            geminiBaseUrl = geminiProvider?.baseUrl.orEmpty(),
+            geminiApiKey = geminiProvider?.apiKey.orEmpty(),
+            geminiVoice = prefs.ttsGeminiVoice,
+            toneStyle = tone
         )
     }
 
-    fun previewVoice(sampleText: String = "你好，我是 OmniChat 语音助手。这段话不会念出任何逗号、句号或标点符号，听起来会更加自然流畅。") {
+    fun previewVoice(sampleText: String = "你好呀，我是 OmniChat！现在的语音是不是比以前更自然、更像真人在跟你聊天了？") {
         speakMessage("preview_sample", sampleText)
     }
 
@@ -1225,6 +1408,14 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { repository.preferencesStore.setTtsSystemVoice(voiceName) }
     }
 
+    fun updateTtsGeminiVoice(voiceName: String) {
+        viewModelScope.launch { repository.preferencesStore.setTtsGeminiVoice(voiceName) }
+    }
+
+    fun updateTtsToneStyle(styleId: String) {
+        viewModelScope.launch { repository.preferencesStore.setTtsToneStyle(styleId) }
+    }
+
     fun saveTtsApiConfig(baseUrl: String, model: String, voice: String, newApiKey: String) {
         viewModelScope.launch {
             val hint = if (newApiKey.isNotBlank()) {
@@ -1234,7 +1425,27 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 null
             }
             repository.preferencesStore.setTtsApiConfig(baseUrl, model, voice, hint)
-            showToast("开源语音接口配置已保存")
+            showToast("开源神经语音配置已保存")
+        }
+    }
+
+    fun reuseSiliconFlowForTts() {
+        val sf = findSiliconFlowProviderForTts()
+        if (sf == null) {
+            showToast("未检测到硅基流动接口，请手动填写 Key")
+            return
+        }
+        val preset = TtsPresets.ALL.first { it.id == "siliconflow_cosyvoice" }
+        viewModelScope.launch {
+            keyVault.saveKey(TTS_KEY_ID, sf.apiKey)
+            repository.preferencesStore.setTtsEngine(TtsEngineType.OPENAI_COMPATIBLE)
+            repository.preferencesStore.setTtsApiConfig(
+                baseUrl = preset.baseUrl,
+                model = preset.model,
+                voice = preset.voice,
+                keyHint = maskApiKey(sf.apiKey)
+            )
+            showToast("已一键启用硅基流动 CosyVoice2 真人语音")
         }
     }
 

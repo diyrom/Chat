@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import android.util.Base64
 import com.example.data.remote.AiApiClient
 import com.example.data.remote.UrlResolver
 import kotlinx.coroutines.CoroutineScope
@@ -23,61 +24,11 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
-
-enum class TtsEngineType(val displayName: String, val subtitle: String) {
-    ANDROID_ENHANCED("增强系统自然语音", "免费离线 · 自动优选高质量人声与停顿"),
-    OPENAI_COMPATIBLE("开源 / 兼容语音接口", "支持 Kokoro、CosyVoice2、ChatTTS、OpenAI")
-}
-
-data class TtsPreset(
-    val id: String,
-    val name: String,
-    val baseUrl: String,
-    val model: String,
-    val voice: String,
-    val hint: String
-)
-
-object TtsPresets {
-    val ALL = listOf(
-        TtsPreset(
-            id = "siliconflow_cosyvoice",
-            name = "硅基流动 CosyVoice2",
-            baseUrl = "https://api.siliconflow.cn/v1",
-            model = "FunAudioLLM/CosyVoice2-0.5B",
-            voice = "FunAudioLLM/CosyVoice2-0.5B:anna",
-            hint = "开源超自然中文人声（可直接使用硅基流动 API Key）"
-        ),
-        TtsPreset(
-            id = "kokoro_local",
-            name = "Kokoro-FastAPI (开源)",
-            baseUrl = "http://192.168.1.100:8880/v1",
-            model = "kokoro",
-            voice = "zf_xiaobei",
-            hint = "Apache 2.0 免费开源，中英文极其自然（支持局域网自建）"
-        ),
-        TtsPreset(
-            id = "openai_tts",
-            name = "OpenAI TTS",
-            baseUrl = "https://api.openai.com/v1",
-            model = "gpt-4o-mini-tts",
-            voice = "nova",
-            hint = "自然流畅，使用 OpenAI API Key"
-        ),
-        TtsPreset(
-            id = "custom_tts",
-            name = "自定义 /audio/speech",
-            baseUrl = "https://",
-            model = "tts-1",
-            voice = "alloy",
-            hint = "适配 Fish Speech、GPT-SoVITS、ChatTTS 等兼容服务"
-        )
-    )
-}
 
 data class VoiceOption(
     val name: String,
@@ -227,7 +178,11 @@ class TtsManager(
         apiBaseUrl: String,
         apiKey: String,
         apiModel: String,
-        apiVoice: String
+        apiVoice: String,
+        geminiBaseUrl: String = "",
+        geminiApiKey: String = "",
+        geminiVoice: String = "Aoede",
+        toneStyle: TtsToneStyle = TtsToneStyle.NATURAL
     ) {
         if (_state.value.activeMessageId == messageId &&
             (_state.value.isSpeaking || _state.value.isSynthesizing)
@@ -237,33 +192,217 @@ class TtsManager(
         }
         stop()
 
-        val segments = SpeechTextCleaner.toSpeechSegments(rawText, skipCodeBlocks)
-        if (segments.isEmpty()) {
+        val naturalText = SpeechTextCleaner.toNaturalText(rawText, skipCodeBlocks)
+        if (naturalText.isBlank()) {
             onError("没有可朗读的有效文字内容")
             return
         }
 
-        if (engineType == TtsEngineType.OPENAI_COMPATIBLE) {
-            if (!UrlResolver.isValidHttpUrl(apiBaseUrl)) {
-                onError("请先在「偏好设置 → 语音播报」中填写有效的开源语音接口地址，或切换为「增强系统自然语音」")
-                return
+        when (engineType) {
+            TtsEngineType.GEMINI_TTS -> {
+                if (geminiApiKey.isBlank()) {
+                    onError("未检测到可用的 Gemini API Key，请先在「接口管理」添加 Gemini，或切换至「开源神经语音 / 本机系统语音」")
+                    return
+                }
+                speakWithGeminiTts(
+                    messageId = messageId,
+                    naturalText = naturalText,
+                    baseUrl = geminiBaseUrl,
+                    apiKey = geminiApiKey,
+                    voiceName = geminiVoice,
+                    toneStyle = toneStyle
+                )
             }
-            speakWithOpenAiCompatible(
-                messageId = messageId,
-                cleanedText = segments.joinToString("，") { it.text },
-                baseUrl = apiBaseUrl,
-                apiKey = apiKey,
-                model = apiModel,
-                voice = apiVoice,
-                speed = speechRate
+            TtsEngineType.OPENAI_COMPATIBLE -> {
+                if (!UrlResolver.isValidHttpUrl(apiBaseUrl)) {
+                    onError("请先在「偏好设置 → 语音播报」中填写有效的开源语音接口地址，或切换为 Gemini / 本机语音")
+                    return
+                }
+                speakWithOpenAiCompatible(
+                    messageId = messageId,
+                    naturalText = naturalText,
+                    baseUrl = apiBaseUrl,
+                    apiKey = apiKey,
+                    model = apiModel,
+                    voice = apiVoice,
+                    speed = speechRate,
+                    toneStyle = toneStyle
+                )
+            }
+            TtsEngineType.ANDROID_ENHANCED -> {
+                val sentenceSegments = SpeechTextCleaner.toSentenceSegments(rawText, skipCodeBlocks)
+                if (sentenceSegments.isEmpty()) {
+                    onError("没有可朗读的有效文字内容")
+                    return
+                }
+                speakWithAndroidTts(
+                    messageId = messageId,
+                    segments = sentenceSegments,
+                    speechRate = speechRate,
+                    pitch = pitch,
+                    voiceName = systemVoiceName
+                )
+            }
+        }
+    }
+
+    private fun speakWithGeminiTts(
+        messageId: String,
+        naturalText: String,
+        baseUrl: String,
+        apiKey: String,
+        voiceName: String,
+        toneStyle: TtsToneStyle
+    ) {
+        _state.update {
+            it.copy(
+                isSynthesizing = true,
+                isSpeaking = false,
+                activeMessageId = messageId,
+                currentStatusText = "正在合成 Gemini 真人语气..."
             )
-        } else {
-            speakWithAndroidTts(
-                messageId = messageId,
-                segments = segments,
-                speechRate = speechRate,
-                pitch = pitch,
-                voiceName = systemVoiceName
+        }
+        synthJob = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val endpoint = TtsAudioUtils.buildGeminiTtsEndpoint(baseUrl, GeminiTtsVoices.DEFAULT_MODEL)
+                    val promptText = "${toneStyle.geminiInstruction}\n\n${naturalText.take(2800)}"
+                    val body = JSONObject().apply {
+                        put(
+                            "contents",
+                            JSONArray().put(
+                                JSONObject().put(
+                                    "parts",
+                                    JSONArray().put(JSONObject().put("text", promptText))
+                                )
+                            )
+                        )
+                        put(
+                            "generationConfig",
+                            JSONObject().apply {
+                                put("responseModalities", JSONArray().put("AUDIO"))
+                                put(
+                                    "speechConfig",
+                                    JSONObject().put(
+                                        "voiceConfig",
+                                        JSONObject().put(
+                                            "prebuiltVoiceConfig",
+                                            JSONObject().put("voiceName", voiceName.ifBlank { "Aoede" })
+                                        )
+                                    )
+                                )
+                            }
+                        )
+                    }
+                    val req = Request.Builder()
+                        .url(endpoint)
+                        .header("Content-Type", "application/json")
+                        .header("x-goog-api-key", apiKey.trim())
+                        .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+
+                    val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
+                    val outFile = File(cacheDir, "gemini_tts_${messageId.take(8)}_${System.currentTimeMillis()}.wav")
+
+                    AiApiClient.httpClient.newCall(req).execute().use { resp ->
+                        val rawResp = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            error(AiApiClient.formatHttpError(resp.code, rawResp))
+                        }
+                        val json = JSONObject(rawResp)
+                        val audioPair = TtsAudioUtils.extractFirstAudioPart(json.optJSONArray("candidates"))
+                            ?: error("Gemini 未返回音频数据，请确认接口支持 gemini-2.5-flash-preview-tts")
+                        val (b64, mime) = audioPair
+                        val rawBytes = Base64.decode(b64, Base64.DEFAULT)
+                        val wavBytes = if (mime.contains("wav", ignoreCase = true) || mime.contains("mp3", ignoreCase = true)) {
+                            rawBytes
+                        } else {
+                            val sampleRate = TtsAudioUtils.parseSampleRateFromMime(mime, 24000)
+                            TtsAudioUtils.pcmToWavBytes(rawBytes, sampleRate = sampleRate)
+                        }
+                        FileOutputStream(outFile).use { it.write(wavBytes) }
+                    }
+                    outFile
+                }
+            }
+            result.fold(
+                onSuccess = { file ->
+                    playAudioFile(messageId, file, "正在播放 Gemini 真人语音...")
+                },
+                onFailure = { err ->
+                    resetIdleState()
+                    onError("Gemini 语音合成失败：${err.message ?: "请检查 Gemini Key 或改用硅基流动 CosyVoice2"}")
+                }
+            )
+        }
+    }
+
+    private fun speakWithOpenAiCompatible(
+        messageId: String,
+        naturalText: String,
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        voice: String,
+        speed: Float,
+        toneStyle: TtsToneStyle
+    ) {
+        _state.update {
+            it.copy(
+                isSynthesizing = true,
+                isSpeaking = false,
+                activeMessageId = messageId,
+                currentStatusText = "正在合成开源神经语音..."
+            )
+        }
+        synthJob = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val cleanBase = baseUrl.trim().trimEnd('/')
+                    val endpoint = when {
+                        cleanBase.endsWith("/audio/speech", true) -> cleanBase
+                        cleanBase.endsWith("/v1", true) -> "$cleanBase/audio/speech"
+                        else -> "$cleanBase/v1/audio/speech"
+                    }
+                    val resolvedModel = model.ifBlank { "tts-1" }
+                    val body = JSONObject().apply {
+                        put("model", resolvedModel)
+                        put("input", naturalText.take(3500))
+                        put("voice", voice.ifBlank { "alloy" })
+                        put("response_format", "mp3")
+                        put("speed", speed.coerceIn(0.6f, 1.6f).toDouble())
+                        if (resolvedModel.contains("gpt-4o-mini-tts", ignoreCase = true)) {
+                            put("instructions", toneStyle.openaiInstruction)
+                        }
+                    }
+                    val reqBuilder = Request.Builder()
+                        .url(endpoint)
+                        .header("Content-Type", "application/json")
+                        .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    if (apiKey.isNotBlank()) {
+                        reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+                    }
+                    val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
+                    val outFile = File(cacheDir, "tts_${messageId.take(8)}_${System.currentTimeMillis()}.mp3")
+                    AiApiClient.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val err = resp.body?.string().orEmpty()
+                            error(AiApiClient.formatHttpError(resp.code, err))
+                        }
+                        val stream = resp.body?.byteStream() ?: error("语音接口返回空音频")
+                        FileOutputStream(outFile).use { out -> stream.copyTo(out) }
+                    }
+                    outFile
+                }
+            }
+            result.fold(
+                onSuccess = { file ->
+                    playAudioFile(messageId, file, "正在播放开源神经语音...")
+                },
+                onFailure = { err ->
+                    resetIdleState()
+                    onError("开源语音合成失败：${err.message ?: "请检查地址与 Key"}")
+                }
             )
         }
     }
@@ -300,7 +439,7 @@ class TtsManager(
                         isSpeaking = true,
                         isSynthesizing = false,
                         activeMessageId = messageId,
-                        currentStatusText = "正在自然朗读..."
+                        currentStatusText = "正在本机自然朗读..."
                     )
                 }
 
@@ -352,79 +491,7 @@ class TtsManager(
             .firstOrNull()
     }
 
-    private fun speakWithOpenAiCompatible(
-        messageId: String,
-        cleanedText: String,
-        baseUrl: String,
-        apiKey: String,
-        model: String,
-        voice: String,
-        speed: Float
-    ) {
-        _state.update {
-            it.copy(
-                isSynthesizing = true,
-                isSpeaking = false,
-                activeMessageId = messageId,
-                currentStatusText = "正在合成开源自然语音..."
-            )
-        }
-        synthJob = scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    val cleanBase = baseUrl.trim().trimEnd('/')
-                    val endpoint = when {
-                        cleanBase.endsWith("/audio/speech", true) -> cleanBase
-                        cleanBase.endsWith("/v1", true) -> "$cleanBase/audio/speech"
-                        else -> "$cleanBase/v1/audio/speech"
-                    }
-                    val body = JSONObject().apply {
-                        put("model", model.ifBlank { "tts-1" })
-                        put("input", cleanedText.take(3500))
-                        put("voice", voice.ifBlank { "alloy" })
-                        put("response_format", "mp3")
-                        put("speed", speed.coerceIn(0.6f, 1.6f).toDouble())
-                    }
-                    val reqBuilder = Request.Builder()
-                        .url(endpoint)
-                        .header("Content-Type", "application/json")
-                        .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    if (apiKey.isNotBlank()) {
-                        reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
-                    }
-                    val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
-                    val outFile = File(cacheDir, "tts_${messageId.take(8)}_${System.currentTimeMillis()}.mp3")
-                    AiApiClient.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        if (!resp.isSuccessful) {
-                            val err = resp.body?.string().orEmpty()
-                            error(AiApiClient.formatHttpError(resp.code, err))
-                        }
-                        val stream = resp.body?.byteStream() ?: error("语音接口返回空音频")
-                        FileOutputStream(outFile).use { out -> stream.copyTo(out) }
-                    }
-                    outFile
-                }
-            }
-            result.fold(
-                onSuccess = { file ->
-                    playAudioFile(messageId, file)
-                },
-                onFailure = { err ->
-                    _state.update {
-                        it.copy(
-                            isSpeaking = false,
-                            isSynthesizing = false,
-                            activeMessageId = null,
-                            currentStatusText = ""
-                        )
-                    }
-                    onError("开源语音合成失败：${err.message ?: "请检查地址与 Key"}")
-                }
-            )
-        }
-    }
-
-    private fun playAudioFile(messageId: String, file: File) {
+    private fun playAudioFile(messageId: String, file: File, statusText: String) {
         runCatching {
             releasePlayer()
             mediaPlayer = MediaPlayer().apply {
@@ -441,7 +508,7 @@ class TtsManager(
                             isSpeaking = true,
                             isSynthesizing = false,
                             activeMessageId = messageId,
-                            currentStatusText = "正在播放开源自然语音..."
+                            currentStatusText = statusText
                         )
                     }
                     mp.start()
@@ -449,26 +516,12 @@ class TtsManager(
                 setOnCompletionListener {
                     file.delete()
                     releasePlayer()
-                    _state.update {
-                        it.copy(
-                            isSpeaking = false,
-                            isSynthesizing = false,
-                            activeMessageId = null,
-                            currentStatusText = ""
-                        )
-                    }
+                    resetIdleState()
                 }
                 setOnErrorListener { _, _, _ ->
                     file.delete()
                     releasePlayer()
-                    _state.update {
-                        it.copy(
-                            isSpeaking = false,
-                            isSynthesizing = false,
-                            activeMessageId = null,
-                            currentStatusText = ""
-                        )
-                    }
+                    resetIdleState()
                     onError("音频播放失败")
                     true
                 }
@@ -480,12 +533,7 @@ class TtsManager(
         }
     }
 
-    fun stop() {
-        synthJob?.cancel()
-        synthJob = null
-        pendingAndroidTask = null
-        runCatching { androidTts?.stop() }
-        releasePlayer()
+    private fun resetIdleState() {
         _state.update {
             it.copy(
                 isSpeaking = false,
@@ -494,6 +542,15 @@ class TtsManager(
                 currentStatusText = ""
             )
         }
+    }
+
+    fun stop() {
+        synthJob?.cancel()
+        synthJob = null
+        pendingAndroidTask = null
+        runCatching { androidTts?.stop() }
+        releasePlayer()
+        resetIdleState()
     }
 
     private fun releasePlayer() {

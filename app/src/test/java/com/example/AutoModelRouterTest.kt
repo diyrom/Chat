@@ -134,10 +134,47 @@ class AutoModelRouterTest {
     }
 
     @Test
-    fun fallbackErrorDetectorMatchesTransientAnd404Errors() {
+    fun fallbackErrorDetectorMatchesAuthPermissionAndTransientErrors() {
         assertTrue(AutoModelRouter.isFallbackableError("接口地址或模型不存在 (404)"))
         assertTrue(AutoModelRouter.isFallbackableError("请求过于频繁或余额不足 (429)"))
         assertTrue(AutoModelRouter.isFallbackableError("服务商服务器异常 (503)"))
-        assertFalse(AutoModelRouter.isFallbackableError("API Key 无效或未授权 (401)"))
+        assertTrue(AutoModelRouter.isFallbackableError("API Key 无效或未授权 (401)"))
+        assertTrue(AutoModelRouter.isFallbackableError("无权限访问此模型 (403)"))
+        assertTrue(AutoModelRouter.isAuthError("API Key 无效或未授权 (401)"))
+        assertFalse(AutoModelRouter.isAuthError("无权限访问此模型 (403)"))
+    }
+
+    @Test
+    fun rankCandidatesRespectsExcludedKeysAndProvidersAndExtractsModelId() {
+        assertEquals("gemini-2.5-flash", AutoModelRouter.extractModelId("自动·对话 → gemini-2.5-flash"))
+        assertEquals("deepseek-chat", AutoModelRouter.extractModelId("回退·编程 → deepseek-chat"))
+        assertEquals("gpt-4o-mini", AutoModelRouter.extractModelId("gpt-4o-mini"))
+
+        // Excluding the top provider (401 auth failure) immediately jumps to another provider
+        val afterAuthSkip = AutoModelRouter.rankCandidates(
+            taskType = RouteTaskType.GENERAL_CHAT,
+            providers = providers,
+            excludedProviderIds = setOf("p_gemini")
+        )
+        assertTrue(afterAuthSkip.isNotEmpty())
+        assertFalse(afterAuthSkip.any { it.provider.id == "p_gemini" })
+        assertEquals("p_deepseek", afterAuthSkip.first().provider.id)
+
+        // Excluding exact key skips only that model on retry
+        val afterModelSkip = AutoModelRouter.rankCandidates(
+            taskType = RouteTaskType.GENERAL_CHAT,
+            providers = providers,
+            excludedKeys = setOf("p_gemini::gemini-2.5-flash")
+        )
+        assertFalse(afterModelSkip.any { it.provider.id == "p_gemini" && it.model == "gemini-2.5-flash" })
+        assertTrue(afterModelSkip.first().model != "gemini-2.5-flash")
+
+        // Video retry skips failed video provider
+        val noVideoLeft = AutoModelRouter.rankCandidates(
+            taskType = RouteTaskType.VIDEO_GEN,
+            providers = providers,
+            excludedProviderIds = setOf("p_gemini")
+        )
+        assertTrue(noVideoLeft.isEmpty())
     }
 }

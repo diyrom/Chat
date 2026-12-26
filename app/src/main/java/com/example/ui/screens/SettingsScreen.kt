@@ -61,8 +61,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.AppPreferences
+import com.example.tts.GeminiTtsVoices
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsPresets
+import com.example.tts.TtsToneStyle
 import com.example.tts.TtsUiState
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.ThemeMode
@@ -73,6 +75,8 @@ fun SettingsScreen(
     preferences: AppPreferences,
     ttsState: TtsUiState,
     hasActiveProviderKey: Boolean,
+    hasGeminiProviderKey: Boolean,
+    hasSiliconFlowProviderKey: Boolean,
     conversationCount: Int,
     videoCount: Int,
     onBack: () -> Unit,
@@ -86,8 +90,11 @@ fun SettingsScreen(
     onTtsRateChange: (Float) -> Unit,
     onTtsPitchChange: (Float) -> Unit,
     onTtsSystemVoiceChange: (String) -> Unit,
+    onTtsGeminiVoiceChange: (String) -> Unit,
+    onTtsToneStyleChange: (String) -> Unit,
     onSaveTtsApiConfig: (baseUrl: String, model: String, voice: String, newKey: String) -> Unit,
     onReuseActiveKeyForTts: () -> Unit,
+    onReuseSiliconFlowForTts: () -> Unit,
     onPreviewVoice: () -> Unit,
     onStopVoice: () -> Unit,
     onClearAllHistory: () -> Unit
@@ -203,7 +210,7 @@ fun SettingsScreen(
                         }
 
                         Text(
-                            text = "已内置智能文本净化引擎：自动过滤 Markdown 星号/井号、URL 链接和标点符号，不念“逗号/句号”，并对长句进行自然分句停顿。",
+                            text = "本机离线语音容易僵硬。想获得最接近真人的呼吸感与情感语气，推荐选择「Gemini 真人语音」（直接复用你已配置的 Gemini Key），或「开源神经语音」中的硅基流动 CosyVoice2 / 自建 Kokoro、Fish Speech、ChatTTS。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -218,6 +225,70 @@ fun SettingsScreen(
                                     onClick = { onTtsEngineChange(engine) },
                                     label = { Text(engine.displayName) }
                                 )
+                            }
+                        }
+
+                        if (ttsState.currentStatusText.isNotBlank()) {
+                            Text(
+                                text = ttsState.currentStatusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        if (preferences.ttsEngine != TtsEngineType.ANDROID_ENHANCED) {
+                            Text(
+                                text = "语气风格（情感停顿）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                TtsToneStyle.entries.forEach { style ->
+                                    FilterChip(
+                                        selected = preferences.ttsToneStyle == style.id,
+                                        onClick = { onTtsToneStyleChange(style.id) },
+                                        label = { Text(style.label) }
+                                    )
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(visible = preferences.ttsEngine == TtsEngineType.GEMINI_TTS) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                Text(
+                                    text = if (hasGeminiProviderKey) {
+                                        "已检测到可用的 Gemini 接口 Key，点选音色即可直接试听（模型：${GeminiTtsVoices.DEFAULT_MODEL}）"
+                                    } else {
+                                        "未检测到 Gemini API Key：请先在「接口管理」添加 Gemini，或切换为「开源神经语音」使用 CosyVoice2。"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (hasGeminiProviderKey) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    }
+                                )
+                                Text(
+                                    text = "选择真人音色",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    GeminiTtsVoices.ALL.forEach { v ->
+                                        FilterChip(
+                                            selected = preferences.ttsGeminiVoice == v.id,
+                                            onClick = { onTtsGeminiVoiceChange(v.id) },
+                                            label = { Text(v.label) }
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -308,10 +379,13 @@ fun SettingsScreen(
                         }
 
                         AnimatedVisibility(visible = preferences.ttsEngine == TtsEngineType.OPENAI_COMPATIBLE) {
+                            val matchedPreset = remember(ttsBaseUrl, ttsModel) {
+                                TtsPresets.findMatchingPreset(ttsBaseUrl, ttsModel)
+                            }
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 Text(
-                                    text = "开源神经语音预设（/v1/audio/speech）",
+                                    text = "开源神经语音预设（兼容 /v1/audio/speech）",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -331,6 +405,35 @@ fun SettingsScreen(
                                         )
                                     }
                                 }
+                                if (matchedPreset != null) {
+                                    Text(
+                                        text = matchedPreset.hint,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (matchedPreset.voiceOptions.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            matchedPreset.voiceOptions.forEach { vo ->
+                                                FilterChip(
+                                                    selected = ttsVoice == vo.id,
+                                                    onClick = { ttsVoice = vo.id },
+                                                    label = { Text(vo.label) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (hasSiliconFlowProviderKey) {
+                                    OutlinedButton(
+                                        onClick = onReuseSiliconFlowForTts,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("一键复用硅基流动 Key 启用 CosyVoice2 真人语音")
+                                    }
+                                }
                                 OutlinedTextField(
                                     value = ttsBaseUrl,
                                     onValueChange = { ttsBaseUrl = it },
@@ -343,7 +446,7 @@ fun SettingsScreen(
                                     value = ttsModel,
                                     onValueChange = { ttsModel = it },
                                     label = { Text("语音模型 ID") },
-                                    placeholder = { Text("FunAudioLLM/CosyVoice2-0.5B / kokoro / tts-1") },
+                                    placeholder = { Text("FunAudioLLM/CosyVoice2-0.5B / kokoro / gpt-4o-mini-tts") },
                                     singleLine = true,
                                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
                                     modifier = Modifier.fillMaxWidth()
@@ -352,7 +455,7 @@ fun SettingsScreen(
                                     value = ttsVoice,
                                     onValueChange = { ttsVoice = it },
                                     label = { Text("音色名称 (Voice)") },
-                                    placeholder = { Text("zf_xiaobei / anna / nova") },
+                                    placeholder = { Text("zf_xiaobei / anna / coral") },
                                     singleLine = true,
                                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
                                     modifier = Modifier.fillMaxWidth()
@@ -364,7 +467,7 @@ fun SettingsScreen(
                                         Text(
                                             if (preferences.ttsApiKeyHint.isNotBlank())
                                                 "语音 API Key（已保存：${preferences.ttsApiKeyHint}）"
-                                            else "语音 API Key（局域网开源可留空）"
+                                            else "语音 API Key（局域网自建开源可留空）"
                                         )
                                     },
                                     singleLine = true,
@@ -391,7 +494,7 @@ fun SettingsScreen(
                                             onClick = onReuseActiveKeyForTts,
                                             modifier = Modifier.weight(1f)
                                         ) {
-                                            Text("复用对话 Key")
+                                            Text("复用当前 Key")
                                         }
                                     }
                                     Button(
