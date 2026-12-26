@@ -496,6 +496,7 @@ object AutoModelRouter {
             m.contains("403") ||
             m.contains("404") ||
             m.contains("400") ||
+            m.contains("408") ||
             m.contains("429") ||
             m.contains("500") ||
             m.contains("502") ||
@@ -511,6 +512,15 @@ object AutoModelRouter {
             m.contains("频繁") ||
             m.contains("余额") ||
             m.contains("配额") ||
+            m.contains("超时") ||
+            m.contains("无法解析") ||
+            m.contains("证书") ||
+            m.contains("连接") ||
+            m.contains("空响应") ||
+            m.contains("空内容") ||
+            m.contains("未收到内容") ||
+            m.contains("请求异常") ||
+            m.contains("中断") ||
             m.contains("unauthorized") ||
             m.contains("forbidden") ||
             m.contains("permission") ||
@@ -525,6 +535,14 @@ object AutoModelRouter {
             m.contains("overloaded") ||
             m.contains("unavailable") ||
             m.contains("timeout") ||
-            m.contains("超时")
+            m.contains("timed out") ||
+            m.contains("socket") ||
+            m.contains("ssl") ||
+            m.contains("reset") ||
+            m.contains("eof") ||
+            m.contains("broken pipe") ||
+            m.contains("failed to connect") ||
+            m.contains("unreachable") ||
+            m.contains("network")
     }
 }

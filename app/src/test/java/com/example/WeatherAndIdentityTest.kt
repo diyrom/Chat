@@ -100,4 +100,26 @@ class WeatherAndIdentityTest {
         assertTrue(hVariants.contains("凤凰县"))
         assertTrue(hVariants.contains("凤凰"))
     }
+
+    @Test
+    fun localWeatherPhrasesTriggerAutoLocation() {
+        val today = LocalDate.of(2026, 12, 26)
+        val localPrompts = listOf(
+            "今天天气怎么样",
+            "今天天气怎么样？",
+            "今天会下雨吗",
+            "今天会不会下雨",
+            "今天需要带伞吗",
+            "我这边天气好不好",
+            "这儿冷不冷",
+            "外面下雨了吗",
+            "帮我看看今天会不会下雨，要不要带伞",
+            "天气咋样"
+        )
+        for (p in localPrompts) {
+            val intent = WeatherAssistant.detectWeatherIntent(p, today)
+            assertNotNull("Expected weather intent for: $p", intent)
+            assertNull("Expected auto current location (null place) for: $p but got '${intent!!.placeName}'", intent.placeName)
+        }
+    }
 }

@@ -8,10 +8,14 @@ import com.example.data.model.ChatAttachment
 import com.example.data.model.ProviderConfig
 import com.example.routing.AutoModelRouter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,6 +23,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -47,14 +52,48 @@ object AiApiClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    val fastFailClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(28, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    private suspend inline fun executeCancellable(
+        client: OkHttpClient,
+        request: Request,
+        block: (okhttp3.Response) -> Unit
+    ) {
+        val call: Call = client.newCall(request)
+        val job = currentCoroutineContext()[Job]
+        val handle = job?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+        try {
+            call.execute().use { resp ->
+                block(resp)
+            }
+        } catch (e: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw e
+        } finally {
+            handle?.dispose()
+        }
+    }
 
     fun streamChat(
         provider: ProviderConfig,
         model: String,
         history: List<MessageEntity>,
         systemPrompt: String,
-        streamEnabled: Boolean
+        streamEnabled: Boolean,
+        fastFail: Boolean = false
     ): Flow<StreamEvent> = flow {
         if (!UrlResolver.isValidHttpUrl(provider.baseUrl)) {
             emit(StreamEvent.Error("API 地址格式无效，请以 https:// 或 http:// 开头"))
@@ -65,15 +104,18 @@ object AiApiClient {
             emit(StreamEvent.Error("请先设置或选择一个模型 ID"))
             return@flow
         }
+        val client = if (fastFail) fastFailClient else httpClient
         try {
             when (provider.protocol) {
                 ApiProtocol.OPENAI_COMPATIBLE ->
-                    streamOpenAi(provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
+                    streamOpenAi(client, provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
                 ApiProtocol.GEMINI_NATIVE ->
-                    streamGemini(provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
+                    streamGemini(client, provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
                 ApiProtocol.ANTHROPIC_NATIVE ->
-                    streamAnthropic(provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
+                    streamAnthropic(client, provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: UnknownHostException) {
             emit(StreamEvent.Error("无法解析域名，请检查 API 地址与网络连接"))
         } catch (e: SocketTimeoutException) {
@@ -81,12 +123,12 @@ object AiApiClient {
         } catch (e: SSLException) {
             emit(StreamEvent.Error("SSL 证书校验失败，请检查接口地址"))
         } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
             emit(StreamEvent.Error(e.message ?: "请求异常，请稍后重试"))
         }
     }.flowOn(Dispatchers.IO)
 
     private suspend fun streamOpenAi(
+        client: OkHttpClient,
         provider: ProviderConfig,
         model: String,
         history: List<MessageEntity>,
@@ -187,15 +229,15 @@ object AiApiClient {
             reqBuilder.header("Authorization", "Bearer ${provider.apiKey.trim()}")
         }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        executeCancellable(client, reqBuilder.build()) { resp ->
             if (!resp.isSuccessful) {
                 val errBody = resp.body?.string().orEmpty()
                 emit(StreamEvent.Error(formatHttpError(resp.code, errBody)))
-                return
+                return@executeCancellable
             }
             val body = resp.body ?: run {
                 emit(StreamEvent.Error("服务端返回空响应"))
-                return
+                return@executeCancellable
             }
             val contentType = resp.header("Content-Type").orEmpty()
             if (!streamEnabled || contentType.contains("application/json", ignoreCase = true)) {
@@ -212,13 +254,14 @@ object AiApiClient {
                     if (total > 0) "$total tok" else ""
                 }.orEmpty()
                 emit(StreamEvent.Done(tokenHint))
-                return
+                return@executeCancellable
             }
 
             var tokenHint = ""
             val reader = BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
             reader.useLines { lines ->
                 for (raw in lines) {
+                    currentCoroutineContext().ensureActive()
                     val line = raw.trim()
                     if (!line.startsWith("data:")) continue
                     val data = line.removePrefix("data:").trim()
@@ -228,7 +271,7 @@ object AiApiClient {
                     val err = chunk.optJSONObject("error")
                     if (err != null) {
                         emit(StreamEvent.Error(err.optString("message", data)))
-                        return
+                        return@executeCancellable
                     }
                     val usage = chunk.optJSONObject("usage")
                     if (usage != null) {
@@ -252,6 +295,7 @@ object AiApiClient {
     }
 
     private suspend fun streamGemini(
+        client: OkHttpClient,
         provider: ProviderConfig,
         model: String,
         history: List<MessageEntity>,
@@ -340,25 +384,26 @@ object AiApiClient {
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        executeCancellable(client, req) { resp ->
             if (!resp.isSuccessful) {
                 emit(StreamEvent.Error(formatHttpError(resp.code, resp.body?.string().orEmpty())))
-                return
+                return@executeCancellable
             }
             val body = resp.body ?: run {
                 emit(StreamEvent.Error("服务端返回空响应"))
-                return
+                return@executeCancellable
             }
             var tokenHint = ""
             if (!streamEnabled) {
                 val json = JSONObject(body.string())
                 tokenHint = parseGeminiPayload(json, emit)
                 emit(StreamEvent.Done(tokenHint))
-                return
+                return@executeCancellable
             }
             val reader = BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
             reader.useLines { lines ->
                 for (raw in lines) {
+                    currentCoroutineContext().ensureActive()
                     val line = raw.trim()
                     if (!line.startsWith("data:")) continue
                     val data = line.removePrefix("data:").trim()
@@ -399,6 +444,7 @@ object AiApiClient {
     }
 
     private suspend fun streamAnthropic(
+        client: OkHttpClient,
         provider: ProviderConfig,
         model: String,
         history: List<MessageEntity>,
@@ -497,14 +543,14 @@ object AiApiClient {
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        executeCancellable(client, req) { resp ->
             if (!resp.isSuccessful) {
                 emit(StreamEvent.Error(formatHttpError(resp.code, resp.body?.string().orEmpty())))
-                return
+                return@executeCancellable
             }
             val body = resp.body ?: run {
                 emit(StreamEvent.Error("服务端返回空响应"))
-                return
+                return@executeCancellable
             }
             if (!streamEnabled) {
                 val json = JSONObject(body.string())
@@ -519,11 +565,12 @@ object AiApiClient {
                     }
                 }
                 emit(StreamEvent.Done())
-                return
+                return@executeCancellable
             }
             val reader = BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8))
             reader.useLines { lines ->
                 for (raw in lines) {
+                    currentCoroutineContext().ensureActive()
                     val line = raw.trim()
                     if (!line.startsWith("data:")) continue
                     val data = line.removePrefix("data:").trim()
@@ -546,7 +593,7 @@ object AiApiClient {
                         "error" -> {
                             val err = obj.optJSONObject("error")
                             emit(StreamEvent.Error(err?.optString("message") ?: "Claude 流式响应错误"))
-                            return
+                            return@executeCancellable
                         }
                     }
                 }

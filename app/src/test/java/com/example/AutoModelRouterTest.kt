@@ -140,6 +140,10 @@ class AutoModelRouterTest {
         assertTrue(AutoModelRouter.isFallbackableError("服务商服务器异常 (503)"))
         assertTrue(AutoModelRouter.isFallbackableError("API Key 无效或未授权 (401)"))
         assertTrue(AutoModelRouter.isFallbackableError("无权限访问此模型 (403)"))
+        assertTrue(AutoModelRouter.isFallbackableError("响应超时（超过 15s 未返回内容）"))
+        assertTrue(AutoModelRouter.isFallbackableError("模型返回空内容"))
+        assertTrue(AutoModelRouter.isFallbackableError("无法解析域名，请检查 API 地址与网络连接"))
+        assertTrue(AutoModelRouter.isFallbackableError("SocketTimeoutException: timed out"))
         assertTrue(AutoModelRouter.isAuthError("API Key 无效或未授权 (401)"))
         assertFalse(AutoModelRouter.isAuthError("无权限访问此模型 (403)"))
     }

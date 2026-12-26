@@ -87,7 +87,9 @@ object WanyangIdentity {
 object WeatherAssistant {
     private val WEATHER_KEYWORDS = listOf(
         "天气预报", "天气", "气温", "温度", "多少度", "下雨", "下雪", "台风",
-        "雷阵雨", "晴天", "冷不冷", "热不热", "带伞", "weather", "forecast"
+        "雷阵雨", "晴天", "阴天", "冷不冷", "热不热", "冷吗", "热吗", "刮风",
+        "大风", "风大", "带伞", "有雨", "降雪", "降温", "升温", "湿度", "雾霾",
+        "穿什么", "weather", "forecast", "rain"
     )
 
     private val BROADCAST_KEYWORDS = listOf("播报", "读一下", "念一下", "语音", "告诉我")
@@ -96,15 +98,21 @@ object WeatherAssistant {
         "帮我查一下", "帮我查询", "帮我看看", "帮我问下", "帮我播报", "帮我查", "帮我看",
         "请你查一下", "请查一下", "请播报", "请告诉我", "请问一下", "请问", "查询一下",
         "查一下", "看一下", "查查", "看看", "搜索", "播报一下", "播报", "告诉我", "查",
-        "现在", "目前", "当地", "当前位置", "当前", "这里", "本地", "今天", "今日",
-        "明天", "明日", "后天", "大后天", "昨天"
+        "我想知道", "想知道", "你帮我看看", "我这边", "我这里", "我这儿", "我们这", "咱们这",
+        "当前位置", "我所在", "所在位置", "目前", "现在", "当地", "当前", "这里", "这边",
+        "这儿", "本地", "外面", "今天", "今日", "明天", "明日", "后天", "大后天", "昨天", "附近"
     )
 
     private val FILLER_SUFFIXES = listOf(
-        "的天气预报", "天气预报", "的天气情况", "天气情况", "天气怎么样", "的天气如何",
-        "的天气", "天气", "怎么样", "如何", "情况", "预报", "气温", "多少度",
-        "冷不冷", "热不热", "下雨吗", "会下雨吗", "下雪吗", "有台风吗",
-        "未来几天", "这几天", "最近", "吗", "呢", "啊", "吧", "呀", "啦"
+        "的天气预报", "天气预报", "的天气情况", "天气情况", "天气怎么样", "天气咋样",
+        "天气好不好", "天气好吗", "的天气如何", "天气如何", "的天气", "天气",
+        "会不会下雨", "会不会下雪", "会不会刮风", "会下雨吗", "会下雨嘛", "会下雨不",
+        "下雨了吗", "有雨吗", "有没有雨", "下雨吗", "下雨嘛", "下雨不",
+        "会下雪吗", "下雪吗", "有台风吗", "刮风吗", "风大不大", "风大吗",
+        "要带伞吗", "需要带伞吗", "带伞吗", "穿什么衣服", "穿什么",
+        "怎么样", "咋样", "好不好", "好吗", "如何", "情况", "预报", "气温", "多少度",
+        "冷不冷", "热不热", "冷吗", "热吗", "未来几天", "这几天", "最近",
+        "吗", "嘛", "呢", "啊", "吧", "呀", "啦", "不"
     )
 
     private val ADMIN_SUFFIXES = listOf(
@@ -248,24 +256,48 @@ object WeatherAssistant {
             }
         }
 
-        // Remove leftover inline filler words
+        // Remove leftover inline filler phrases
         s = s.replace("查一下", "")
             .replace("天气预报", "")
             .replace("天气", "")
+            .replace("会不会", "")
+            .replace("有没有", "")
+            .replace("下雨", "")
+            .replace("下雪", "")
+            .replace("刮风", "")
+            .replace("带伞", "")
+            .replace("穿什么", "")
+            .replace("外面", "")
             .replace("的", "")
             .replace("当地", "")
             .replace("当前", "")
             .replace("本地", "")
+            .replace("我这边", "")
+            .replace("我这里", "")
+            .replace("我这儿", "")
+            .replace("这边", "")
             .replace("这里", "")
+            .replace("这儿", "")
+            .replace("附近", "")
             .replace("我这", "")
+            .replace("要不要", "")
             .replace("播报", "")
             .replace("一下", "")
             .replace("请问", "")
+            .replace("今天", "")
+            .replace("明天", "")
+            .replace("后天", "")
+            .replace("现在", "")
             .trim()
 
         if (s.isBlank() || s.length > 24) return null
-        val invalidOnly = setOf("今天", "明天", "后天", "现在", "什么", "怎样", "哪里", "我", "你", "他", "它")
+        val invalidOnly = setOf(
+            "今天", "明天", "后天", "现在", "什么", "怎样", "咋样", "怎么样", "好不好",
+            "哪里", "我", "你", "他", "它", "会", "不会", "有", "没有", "要", "不要", "要不要",
+            "冷", "热", "雨", "雪", "风", "阴", "晴", "冷不冷", "热不热", "风大", "湿"
+        )
         if (s in invalidOnly) return null
+        if (s.length == 1 && !s.endsWith("县") && !s.endsWith("市")) return null
         return s
     }
 
@@ -682,9 +714,13 @@ object WeatherAssistant {
     }.getOrNull()
 
     private fun getIpLocation(): ResolvedLocation? {
-        // Primary: ipwho.is (HTTPS, Chinese city names, zero key)
+        // 1) ipwho.is (HTTPS, Chinese city names, zero key)
         runCatching {
-            val req = Request.Builder().url("https://ipwho.is/?lang=zh-CN").get().build()
+            val req = Request.Builder()
+                .url("https://ipwho.is/?lang=zh-CN")
+                .header("User-Agent", "OmniChat-Android/1.0")
+                .get()
+                .build()
             weatherHttpClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val json = JSONObject(resp.body?.string().orEmpty())
@@ -702,14 +738,63 @@ object WeatherAssistant {
                 }
             }
         }
-        // Fallback: geojs.io (HTTPS, zero key)
+        // 2) geojs.io (HTTPS, zero key)
+        runCatching {
+            val req = Request.Builder()
+                .url("https://get.geojs.io/v1/ip/geo.json")
+                .header("User-Agent", "OmniChat-Android/1.0")
+                .get()
+                .build()
+            weatherHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val json = JSONObject(resp.body?.string().orEmpty())
+                    val lat = json.optString("latitude").toDoubleOrNull()
+                    val lon = json.optString("longitude").toDoubleOrNull()
+                    if (lat != null && lon != null) {
+                        val city = json.optString("city")
+                        val region = json.optString("region")
+                        val label = listOf(region, city).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                            .ifBlank { "IP 定位地区" }
+                        return ResolvedLocation(lat, lon, label, "IP 自动定位")
+                    }
+                }
+            }
+        }
+        // 3) api.ip.sb/geoip (HTTPS, fast in Asia/mainland China, zero key)
+        runCatching {
+            val req = Request.Builder()
+                .url("https://api.ip.sb/geoip")
+                .header("User-Agent", "OmniChat-Android/1.0")
+                .get()
+                .build()
+            weatherHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val json = JSONObject(resp.body?.string().orEmpty())
+                    val lat = json.optDouble("latitude", Double.NaN)
+                    val lon = json.optDouble("longitude", Double.NaN)
+                    if (!lat.isNaN() && !lon.isNaN()) {
+                        val city = json.optString("city")
+                        val region = json.optString("region")
+                        val label = listOf(region, city).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                            .ifBlank { "IP 定位地区" }
+                        return ResolvedLocation(lat, lon, label, "IP 自动定位")
+                    }
+                }
+            }
+        }
+        // 4) ipapi.co (HTTPS, zero key)
         return runCatching {
-            val req = Request.Builder().url("https://get.geojs.io/v1/ip/geo.json").get().build()
+            val req = Request.Builder()
+                .url("https://ipapi.co/json/")
+                .header("User-Agent", "OmniChat-Android/1.0")
+                .get()
+                .build()
             weatherHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val json = JSONObject(resp.body?.string().orEmpty())
-                val lat = json.optString("latitude").toDoubleOrNull() ?: return null
-                val lon = json.optString("longitude").toDoubleOrNull() ?: return null
+                val lat = json.optDouble("latitude", Double.NaN)
+                val lon = json.optDouble("longitude", Double.NaN)
+                if (lat.isNaN() || lon.isNaN()) return null
                 val city = json.optString("city")
                 val region = json.optString("region")
                 val label = listOf(region, city).filter { it.isNotBlank() }.distinct().joinToString(" · ")

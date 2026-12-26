@@ -248,12 +248,16 @@ fun ChatScreen(
 
     LaunchedEffect(state.pendingWeatherRequestId) {
         if (state.pendingWeatherRequestId != null) {
-            locationPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_COARSE_LOCATION,
-                    Manifest.permission.ACCESS_FINE_LOCATION
+            runCatching {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    )
                 )
-            )
+            }.onFailure {
+                onResolvePendingWeather()
+            }
         }
     }
 

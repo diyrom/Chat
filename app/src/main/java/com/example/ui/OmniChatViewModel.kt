@@ -50,6 +50,7 @@ import com.example.weather.WeatherIntent
 import com.example.weather.WeatherResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -128,6 +129,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private val pollingJobs = mutableMapOf<String, Job>()
     private var didAutoRecheckThisSession = false
     private var didRestoreLastConversation = false
+    private var didPromptLocationThisSession = false
     private var pendingWeatherPrompt: String? = null
     private var pendingWeatherIntent: WeatherIntent? = null
     // Tracks failed provider::model pairs per conversation so Retry always advances to the next model
@@ -1004,59 +1006,93 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         it.copy(streamingText = "", streamingReasoning = "")
                     }
 
-                    AiApiClient.streamChat(
-                        provider = candidate.provider,
-                        model = candidate.model,
-                        history = history,
-                        systemPrompt = prefs.globalSystemPrompt,
-                        streamEnabled = prefs.streamingEnabled
-                    ).collect { event ->
-                        when (event) {
-                            is StreamEvent.Reasoning -> {
-                                explicitReasoningBuilder.append(event.text)
-                                _uiState.update {
-                                    it.copy(streamingReasoning = explicitReasoningBuilder.toString())
-                                }
-                            }
-                            is StreamEvent.Delta -> {
-                                rawContentBuilder.append(event.text)
-                                val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
-                                val combinedReasoning = buildString {
-                                    if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
-                                    if (parsedReasoning.isNotEmpty()) {
-                                        if (isNotEmpty()) append("\n")
-                                        append(parsedReasoning)
+                    val hasRemainingCandidate = candidates.drop(index + 1)
+                        .any { it.provider.id !in skippedAuthProviders }
+                    val canFastFail = allowFallbackOnError && hasRemainingCandidate
+                    val firstTokenTimeoutMs = when {
+                        !canFastFail -> 90_000L
+                        AutoModelRouter.isReasoningModel(candidate.model) -> 28_000L
+                        else -> 15_000L
+                    }
+
+                    var firstTokenReceived = false
+                    var timedOutBeforeFirstToken = false
+
+                    coroutineScope {
+                        val collectJob = launch {
+                            AiApiClient.streamChat(
+                                provider = candidate.provider,
+                                model = candidate.model,
+                                history = history,
+                                systemPrompt = prefs.globalSystemPrompt,
+                                streamEnabled = prefs.streamingEnabled,
+                                fastFail = canFastFail
+                            ).collect { event ->
+                                when (event) {
+                                    is StreamEvent.Reasoning -> {
+                                        firstTokenReceived = true
+                                        explicitReasoningBuilder.append(event.text)
+                                        _uiState.update {
+                                            it.copy(streamingReasoning = explicitReasoningBuilder.toString())
+                                        }
+                                    }
+                                    is StreamEvent.Delta -> {
+                                        firstTokenReceived = true
+                                        rawContentBuilder.append(event.text)
+                                        val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
+                                        val combinedReasoning = buildString {
+                                            if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
+                                            if (parsedReasoning.isNotEmpty()) {
+                                                if (isNotEmpty()) append("\n")
+                                                append(parsedReasoning)
+                                            }
+                                        }
+                                        _uiState.update {
+                                            it.copy(
+                                                streamingText = parsedContent,
+                                                streamingReasoning = combinedReasoning
+                                            )
+                                        }
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastDbFlush > 450L) {
+                                            lastDbFlush = now
+                                            repository.updateMessage(
+                                                placeholder.copy(
+                                                    modelUsed = activeLabel,
+                                                    content = parsedContent,
+                                                    reasoningContent = combinedReasoning
+                                                )
+                                            )
+                                        }
+                                    }
+                                    is StreamEvent.Done -> {
+                                        tokenHint = event.tokenHint
+                                    }
+                                    is StreamEvent.Error -> {
+                                        errorMsg = event.message
                                     }
                                 }
-                                _uiState.update {
-                                    it.copy(
-                                        streamingText = parsedContent,
-                                        streamingReasoning = combinedReasoning
-                                    )
-                                }
-                                val now = System.currentTimeMillis()
-                                if (now - lastDbFlush > 450L) {
-                                    lastDbFlush = now
-                                    repository.updateMessage(
-                                        placeholder.copy(
-                                            modelUsed = activeLabel,
-                                            content = parsedContent,
-                                            reasoningContent = combinedReasoning
-                                        )
-                                    )
-                                }
-                            }
-                            is StreamEvent.Done -> {
-                                tokenHint = event.tokenHint
-                            }
-                            is StreamEvent.Error -> {
-                                errorMsg = event.message
                             }
                         }
+                        val watchdogJob = launch {
+                            delay(firstTokenTimeoutMs)
+                            if (!firstTokenReceived && collectJob.isActive) {
+                                timedOutBeforeFirstToken = true
+                                collectJob.cancel()
+                            }
+                        }
+                        collectJob.join()
+                        watchdogJob.cancel()
+                    }
+
+                    val hasOutput = rawContentBuilder.isNotEmpty() || explicitReasoningBuilder.isNotEmpty()
+                    if (timedOutBeforeFirstToken && !hasOutput) {
+                        errorMsg = "响应超时（超过 ${firstTokenTimeoutMs / 1000}s 未返回内容）"
+                    } else if (errorMsg == null && !hasOutput && !cancelled) {
+                        errorMsg = "模型返回空内容"
                     }
 
                     val currentError = errorMsg
-                    val hasOutput = rawContentBuilder.isNotEmpty() || explicitReasoningBuilder.isNotEmpty()
                     val candidateKey = ModelHealthManager.makeKey(candidate.provider.id, candidate.model)
 
                     // Update persistent model health cooldown / 小黑屋 tracker & retry exclusions
@@ -1068,25 +1104,26 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     } else if (currentError != null && !hasOutput) {
                         healthManager.recordFailure(candidate.provider.id, candidate.model, currentError)
                         convFailedKeys.add(candidateKey)
+                        if (lastSuccessfulByConversation[conversationId] == (candidate.provider.id to candidate.model)) {
+                            lastSuccessfulByConversation.remove(conversationId)
+                        }
                         if (AutoModelRouter.isAuthError(currentError)) {
                             authFailedProviderIds.add(candidate.provider.id)
                             skippedAuthProviders.add(candidate.provider.id)
                         }
                     }
 
-                    val hasRemainingCandidate = candidates.drop(index + 1)
-                        .any { it.provider.id !in skippedAuthProviders }
-
                     val canRetryNext = allowFallbackOnError &&
                         !hasOutput &&
                         currentError != null &&
                         AutoModelRouter.isFallbackableError(currentError) &&
-                        hasRemainingCandidate
+                        candidates.drop(index + 1).any { it.provider.id !in skippedAuthProviders }
 
                     if (canRetryNext) {
                         val rec = healthManager.getRecord(candidate.provider.id, candidate.model)
                         val hint = when {
                             AutoModelRouter.isAuthError(currentError) -> "鉴权401·已跳过该接口"
+                            timedOutBeforeFirstToken -> "超时已跳过"
                             rec?.status() == ModelHealthStatus.QUARANTINED ->
                                 "已入小黑屋${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
                             rec?.status() == ModelHealthStatus.COOLDOWN ->
@@ -1504,8 +1541,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun handleWeatherRequest(prompt: String, intent: WeatherIntent) {
-        // Ask for location permission once when user didn't name a city; if denied we auto-fallback to IP
-        if (intent.placeName.isNullOrBlank() && !WeatherAssistant.hasLocationPermission(getApplication())) {
+        // Ask for location permission once per session when user didn't name a city; if denied we auto-fallback to IP
+        if (intent.placeName.isNullOrBlank() &&
+            !WeatherAssistant.hasLocationPermission(getApplication()) &&
+            !didPromptLocationThisSession
+        ) {
+            didPromptLocationThisSession = true
             pendingWeatherPrompt = prompt
             pendingWeatherIntent = intent
             _uiState.update { it.copy(pendingWeatherRequestId = UUID.randomUUID().toString()) }
