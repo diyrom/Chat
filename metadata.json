@@ -1,0 +1,6 @@
+{
+  "name": "OmniChat",
+  "description": "多协议手机版 AI 聊天客户端，支持自定义 OpenAI、Google Gemini、Anthropic、DeepSeek 等接口与 Key，内置文件与代码上传、流式 Markdown 渲染及视频生成工坊。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

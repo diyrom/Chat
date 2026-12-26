@@ -1,0 +1,125 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ui.AppScreen
+import com.example.ui.OmniChatViewModel
+import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.ProvidersScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.VideoStudioScreen
+import com.example.ui.theme.OmniChatTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            OmniChatRoot()
+        }
+    }
+}
+
+@Composable
+fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.toastMessage) {
+        state.toastMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearToast()
+        }
+    }
+
+    OmniChatTheme(themeMode = state.preferences.themeMode) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Crossfade(
+                targetState = state.currentScreen,
+                label = "screen_crossfade"
+            ) { screen ->
+                when (screen) {
+                    AppScreen.CHAT -> ChatScreen(
+                        state = state,
+                        onNavigate = viewModel::navigateTo,
+                        onNewChat = viewModel::startNewChat,
+                        onSelectConversation = viewModel::selectConversation,
+                        onRenameConversation = viewModel::renameConversation,
+                        onTogglePinConversation = viewModel::togglePinConversation,
+                        onDeleteConversation = viewModel::deleteConversation,
+                        onSelectProviderModel = viewModel::selectProviderAndModel,
+                        onComposerModeChange = viewModel::setComposerMode,
+                        onImportAttachment = viewModel::importAttachment,
+                        onAddPastedCode = viewModel::addPastedCode,
+                        onRemoveAttachment = viewModel::removePendingAttachment,
+                        onSendMessage = viewModel::sendMessage,
+                        onStopStreaming = viewModel::stopStreaming,
+                        onRegenerateMessage = viewModel::regenerateMessage,
+                        onDeleteMessage = viewModel::deleteMessage,
+                        onDeleteVideoTask = viewModel::deleteVideoTask
+                    )
+
+                    AppScreen.PROVIDERS -> ProvidersScreen(
+                        providers = state.providers,
+                        onBack = { viewModel.navigateTo(AppScreen.CHAT) },
+                        onSaveProvider = viewModel::saveProvider,
+                        onDeleteProvider = viewModel::deleteProvider,
+                        onSetActiveProvider = viewModel::setActiveProvider,
+                        onTestConnection = viewModel::testProviderConnection,
+                        onFetchModels = viewModel::fetchModelsForConfig
+                    )
+
+                    AppScreen.VIDEO_STUDIO -> VideoStudioScreen(
+                        providers = state.providers,
+                        activeProvider = state.activeProvider,
+                        videoTasks = state.videoTasks,
+                        onBack = { viewModel.navigateTo(AppScreen.CHAT) },
+                        onOpenProviders = { viewModel.navigateTo(AppScreen.PROVIDERS) },
+                        onGenerate = viewModel::generateVideoInStudio,
+                        onDeleteTask = viewModel::deleteVideoTask
+                    )
+
+                    AppScreen.SETTINGS -> SettingsScreen(
+                        preferences = state.preferences,
+                        conversationCount = state.conversations.size,
+                        videoCount = state.videoTasks.size,
+                        onBack = { viewModel.navigateTo(AppScreen.CHAT) },
+                        onThemeChange = viewModel::updateThemeMode,
+                        onStreamingChange = viewModel::updateStreamingEnabled,
+                        onShowReasoningChange = viewModel::updateShowReasoning,
+                        onSaveSystemPrompt = viewModel::updateGlobalSystemPrompt,
+                        onClearAllHistory = viewModel::clearAllHistory
+                    )
+                }
+            }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(bottom = 84.dp, start = 16.dp, end = 16.dp)
+            )
+        }
+    }
+}
