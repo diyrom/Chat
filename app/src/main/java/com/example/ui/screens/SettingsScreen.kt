@@ -18,9 +18,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Save
@@ -54,8 +57,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -269,22 +274,26 @@ fun SettingsScreen(
                                     },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(
-                                        text = if (geminiProxySummary != null) {
-                                            "已自动跟随「接口管理」：$geminiProxySummary · 代理地址变更时自动同步；若当前代理不支持语音将自动回退本机自然语音。"
-                                        } else {
-                                            "暂未在「接口管理」发现含 Gemini 模型或自定义中转代理：请先添加接口并拉取模型；当前试听/朗读将自动回退本机自然语音。"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (geminiProxySummary != null) {
-                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSecondaryContainer
-                                        },
-                                        modifier = Modifier.padding(12.dp)
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = if (geminiProxySummary != null) {
+                                                "已自动跟随「接口管理」：$geminiProxySummary · 代理地址变更时自动同步；若当前代理不支持语音将自动回退本机自然语音。"
+                                            } else {
+                                                "暂未在「接口管理」发现含 Gemini 模型或自定义中转代理：请先添加接口并拉取模型；当前试听/朗读将自动回退本机自然语音。"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (geminiProxySummary != null) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            },
+                                            modifier = Modifier.padding(12.dp)
+                                        )
+                                    }
                                 }
                                 if (ttsState.lastDiagnostic.isNotBlank()) {
+                                    val clipboard = LocalClipboardManager.current
+                                    var diagCopied by remember(ttsState.lastDiagnostic) { mutableStateOf(false) }
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -292,23 +301,47 @@ fun SettingsScreen(
                                     ) {
                                         Column(
                                             modifier = Modifier.padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(
-                                                text = "最近一次代理诊断：${ttsState.lastDiagnostic}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.error
-                                            )
-                                            Text(
-                                                text = "原因说明：即使远程已填 Gemini API/Key，若中转服务仅按 OpenAI 文字协议转发 /v1/chat/completions（未透传原生 /v1beta/...:generateContent 或未放行 tts 模型），云端语音也会返回失败。可开启代理原生 /v1beta 透传，或让语音单独切到「开源神经语音」（如国内直连的硅基流动 CosyVoice2）。",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            OutlinedButton(
-                                                onClick = { onTtsEngineChange(TtsEngineType.OPENAI_COMPATIBLE) },
-                                                modifier = Modifier.fillMaxWidth()
+                                            SelectionContainer {
+                                                Text(
+                                                    text = "最近一次代理诊断：${ttsState.lastDiagnostic}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                            }
+                                            SelectionContainer {
+                                                Text(
+                                                    text = "原因说明：即使远程已填 Gemini API/Key，若中转服务仅按 OpenAI 文字协议转发 /v1/chat/completions（未透传原生 /v1beta/...:generateContent 或未放行 tts 模型），云端语音也会返回失败。可开启代理原生 /v1beta 透传，或让语音单独切到「开源神经语音」（如国内直连的硅基流动 CosyVoice2）。",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                Text("语音单独改用「开源神经语音」(不影响聊天接口)")
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        clipboard.setText(AnnotatedString(ttsState.lastDiagnostic))
+                                                        diagCopied = true
+                                                    },
+                                                    modifier = Modifier.testTag("copy_tts_diagnostic_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (diagCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(if (diagCopied) "已复制" else "复制报错")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { onTtsEngineChange(TtsEngineType.OPENAI_COMPATIBLE) },
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("改用开源神经语音")
+                                                }
                                             }
                                         }
                                     }

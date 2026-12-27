@@ -296,6 +296,26 @@ object TtsAudioUtils {
         }
         return null
     }
+
+    fun extractErrorMessage(rawBody: String, maxChars: Int = 160): String {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return ""
+        val parsed = runCatching {
+            val obj = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed).optJSONObject(0)
+                trimmed.startsWith("{") -> JSONObject(trimmed)
+                else -> null
+            }
+            obj?.optJSONObject("error")?.optString("message").orEmpty()
+                .ifBlank { obj?.optString("message").orEmpty() }
+                .ifBlank { obj?.optString("detail").orEmpty() }
+        }.getOrDefault("")
+        val clean = parsed.ifBlank { trimmed.replace(Regex("<[^>]+>"), " ") }
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(maxChars)
+        return if (clean.isNotBlank()) "($clean)" else ""
+    }
 }
 
 data class GeminiTtsCandidate(

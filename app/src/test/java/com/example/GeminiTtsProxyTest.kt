@@ -98,6 +98,12 @@ class GeminiTtsProxyTest {
         assertEquals("audio/L16;rate=24000", geminiAudio?.second)
 
         assertNull(TtsAudioUtils.extractOpenAiChatAudio(JSONObject("{}")))
+
+        val googleArrayErr = """[{"error":{"code":400,"message":"Invalid value at 'audio.format' (wav)"}}]"""
+        assertEquals(
+            "(Invalid value at 'audio.format' (wav))",
+            TtsAudioUtils.extractErrorMessage(googleArrayErr)
+        )
     }
 
     @Test

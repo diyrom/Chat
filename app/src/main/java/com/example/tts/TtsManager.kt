@@ -436,6 +436,21 @@ class TtsManager(
             { m: String -> "$root/gemini/v1beta/models/${m.trim().removePrefix("models/")}:generateContent" }
         )
 
+        // For OpenAI-compatible custom relays holding server keys, try no dummy auth header first so proxies
+        // forwarding headers to generativelanguage.googleapis.com don't trigger OAuth2 Bearer 401 errors.
+        val authStrategies: List<Pair<String, String>?> = if (candidate.protocol == com.example.data.model.ApiProtocol.OPENAI_COMPATIBLE) {
+            buildList {
+                add(null)
+                if (candidate.apiKey.isNotBlank()) {
+                    add("x-goog-api-key" to candidate.apiKey)
+                    add("Authorization" to "Bearer ${candidate.apiKey}")
+                }
+            }
+        } else {
+            if (candidate.apiKey.isNotBlank()) listOf("x-goog-api-key" to candidate.apiKey)
+            else listOf(null)
+        }
+
         for (model in ttsModels) {
             val body = JSONObject().apply {
                 put(
@@ -468,65 +483,64 @@ class TtsManager(
 
             for ((pathIdx, makeUrl) in pathTemplates.withIndex()) {
                 val endpoint = makeUrl(model)
-                // For OpenAI-compatible proxies with remote-managed keys, avoid leaking dummy keys via x-goog-api-key first
-                val preferBearerOnly = candidate.protocol == com.example.data.model.ApiProtocol.OPENAI_COMPATIBLE &&
-                    candidate.apiKey.isNotBlank()
-                val reqBuilder = Request.Builder()
-                    .url(endpoint)
-                    .header("Content-Type", "application/json")
-                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                if (candidate.apiKey.isNotBlank()) {
-                    if (preferBearerOnly) {
-                        reqBuilder.header("Authorization", "Bearer ${candidate.apiKey}")
-                    } else {
-                        reqBuilder.header("x-goog-api-key", candidate.apiKey)
+                var lastCode = -1
+
+                for (authHeader in authStrategies) {
+                    val reqBuilder = Request.Builder()
+                        .url(endpoint)
+                        .header("Content-Type", "application/json")
+                        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    if (authHeader != null) {
+                        reqBuilder.header(authHeader.first, authHeader.second)
                     }
+
+                    val attempt = runCatching {
+                        AiApiClient.fastFailClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            val rawResp = resp.body?.string().orEmpty()
+                            if (!resp.isSuccessful) {
+                                return@use ChannelAttemptResult(
+                                    null,
+                                    "原生接口 HTTP ${resp.code}${extractShortReason(rawResp)}"
+                                ) to resp.code
+                            }
+                            if (rawResp.isBlank()) {
+                                return@use ChannelAttemptResult(null, "原生接口返回空响应") to resp.code
+                            }
+                            val json = JSONObject(rawResp)
+                            val audioPair = TtsAudioUtils.extractFirstAudioPart(json.optJSONArray("candidates"))
+                                ?: return@use ChannelAttemptResult(null, "原生接口返回无音频字段") to resp.code
+                            val (b64, mime) = audioPair
+                            val rawBytes = Base64.decode(b64, Base64.DEFAULT)
+                            if (rawBytes.size <= 128) {
+                                return@use ChannelAttemptResult(null, "原生接口音频过短") to resp.code
+                            }
+                            val isEncoded = mime.contains("wav", ignoreCase = true) ||
+                                mime.contains("mp3", ignoreCase = true) ||
+                                mime.contains("mpeg", ignoreCase = true)
+                            val outBytes = if (isEncoded) {
+                                rawBytes
+                            } else {
+                                val sampleRate = TtsAudioUtils.parseSampleRateFromMime(mime, 24000)
+                                TtsAudioUtils.pcmToWavBytes(rawBytes, sampleRate = sampleRate)
+                            }
+                            val ext = if (mime.contains("mp3", true) || mime.contains("mpeg", true)) "mp3" else "wav"
+                            val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
+                            val outFile = File(cacheDir, "gemini_tts_${messageId.take(8)}_${System.currentTimeMillis()}.$ext")
+                            FileOutputStream(outFile).use { it.write(outBytes) }
+                            ChannelAttemptResult(outFile, "") to resp.code
+                        }
+                    }.getOrElse { err ->
+                        ChannelAttemptResult(null, "原生接口异常(${err.javaClass.simpleName})") to -1
+                    }
+
+                    if (attempt.first.file != null) return attempt.first
+                    lastReason = attempt.first.diagnostic
+                    lastCode = attempt.second
+                    if (lastCode != 401 && lastCode != 403) break
                 }
 
-                val attempt = runCatching {
-                    AiApiClient.fastFailClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        val rawResp = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            return@use ChannelAttemptResult(
-                                null,
-                                "原生接口 HTTP ${resp.code}${extractShortReason(rawResp)}"
-                            ) to resp.code
-                        }
-                        if (rawResp.isBlank()) {
-                            return@use ChannelAttemptResult(null, "原生接口返回空响应") to resp.code
-                        }
-                        val json = JSONObject(rawResp)
-                        val audioPair = TtsAudioUtils.extractFirstAudioPart(json.optJSONArray("candidates"))
-                            ?: return@use ChannelAttemptResult(null, "原生接口返回无音频字段") to resp.code
-                        val (b64, mime) = audioPair
-                        val rawBytes = Base64.decode(b64, Base64.DEFAULT)
-                        if (rawBytes.size <= 128) {
-                            return@use ChannelAttemptResult(null, "原生接口音频过短") to resp.code
-                        }
-                        val isEncoded = mime.contains("wav", ignoreCase = true) ||
-                            mime.contains("mp3", ignoreCase = true) ||
-                            mime.contains("mpeg", ignoreCase = true)
-                        val outBytes = if (isEncoded) {
-                            rawBytes
-                        } else {
-                            val sampleRate = TtsAudioUtils.parseSampleRateFromMime(mime, 24000)
-                            TtsAudioUtils.pcmToWavBytes(rawBytes, sampleRate = sampleRate)
-                        }
-                        val ext = if (mime.contains("mp3", true) || mime.contains("mpeg", true)) "mp3" else "wav"
-                        val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
-                        val outFile = File(cacheDir, "gemini_tts_${messageId.take(8)}_${System.currentTimeMillis()}.$ext")
-                        FileOutputStream(outFile).use { it.write(outBytes) }
-                        ChannelAttemptResult(outFile, "") to resp.code
-                    }
-                }.getOrElse { err ->
-                    ChannelAttemptResult(null, "原生接口异常(${err.javaClass.simpleName})") to -1
-                }
-
-                if (attempt.first.file != null) return attempt.first
-                lastReason = attempt.first.diagnostic
-                val code = attempt.second
                 // Only try the /gemini/v1beta fallback mount if /v1beta returned 404
-                if (pathIdx == 0 && code != 404) break
+                if (pathIdx == 0 && lastCode != 404) break
             }
         }
         return ChannelAttemptResult(null, lastReason.ifBlank { "原生接口不支持" })
@@ -551,70 +565,90 @@ class TtsManager(
         val resolvedVoice = voiceName.ifBlank { "Aoede" }
         var lastReason = ""
 
+        val payloadVariants = listOf(
+            Triple(listOf("audio"), resolvedVoice, "wav"),
+            Triple(listOf("audio"), "alloy", "pcm16"),
+            Triple(listOf("text", "audio"), resolvedVoice, "wav")
+        )
+
         for (model in chatModels) {
-            val body = JSONObject().apply {
-                put("model", model)
-                put(
-                    "messages",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put("content", promptText)
-                    )
-                )
-                put("modalities", JSONArray().put("text").put("audio"))
-                put(
-                    "audio",
-                    JSONObject()
-                        .put("voice", resolvedVoice)
-                        .put("format", "wav")
-                )
-                put("stream", false)
-            }
-            val reqBuilder = Request.Builder()
-                .url(endpoint)
-                .header("Content-Type", "application/json")
-                .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (candidate.apiKey.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer ${candidate.apiKey}")
-            }
-
-            val res = runCatching {
-                AiApiClient.fastFailClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    val rawResp = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        return@use ChannelAttemptResult(
-                            null,
-                            "对话音频 HTTP ${resp.code}${extractShortReason(rawResp)}"
+            var abortRestOfVariants = false
+            for ((modalitiesList, voiceArg, formatArg) in payloadVariants) {
+                val body = JSONObject().apply {
+                    put("model", model)
+                    put(
+                        "messages",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("role", "user")
+                                .put("content", promptText)
                         )
-                    }
-                    if (rawResp.isBlank()) {
-                        return@use ChannelAttemptResult(null, "对话音频返回空响应")
-                    }
-                    val json = JSONObject(rawResp)
-                    val audioPair = TtsAudioUtils.extractOpenAiChatAudio(json)
-                        ?: TtsAudioUtils.extractFirstAudioPart(json.optJSONArray("candidates"))
-                        ?: return@use ChannelAttemptResult(null, "对话接口仅返回文本无音频")
-                    val (b64, mime) = audioPair
-                    val rawBytes = Base64.decode(b64, Base64.DEFAULT)
-                    if (rawBytes.size <= 128) {
-                        return@use ChannelAttemptResult(null, "对话音频过短")
-                    }
-                    val outBytes = if (mime.contains("L16", ignoreCase = true)) {
-                        TtsAudioUtils.pcmToWavBytes(rawBytes, sampleRate = 24000)
-                    } else rawBytes
-                    val ext = if (mime.contains("mpeg", true) || mime.contains("mp3", true)) "mp3" else "wav"
-                    val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
-                    val outFile = File(cacheDir, "gemini_oai_tts_${messageId.take(8)}_${System.currentTimeMillis()}.$ext")
-                    FileOutputStream(outFile).use { it.write(outBytes) }
-                    ChannelAttemptResult(outFile, "")
+                    )
+                    put("modalities", JSONArray().apply { modalitiesList.forEach { put(it) } })
+                    put(
+                        "audio",
+                        JSONObject()
+                            .put("voice", voiceArg)
+                            .put("format", formatArg)
+                    )
+                    put("stream", false)
                 }
-            }.getOrElse { err ->
-                ChannelAttemptResult(null, "对话音频异常(${err.javaClass.simpleName})")
-            }
+                val reqBuilder = Request.Builder()
+                    .url(endpoint)
+                    .header("Content-Type", "application/json")
+                    .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                if (candidate.apiKey.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer ${candidate.apiKey}")
+                }
 
-            if (res.file != null) return res
-            lastReason = res.diagnostic
+                val attempt = runCatching {
+                    AiApiClient.fastFailClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        val rawResp = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            return@use ChannelAttemptResult(
+                                null,
+                                "对话音频 HTTP ${resp.code}${extractShortReason(rawResp)}"
+                            ) to resp.code
+                        }
+                        if (rawResp.isBlank()) {
+                            return@use ChannelAttemptResult(null, "对话音频返回空响应") to resp.code
+                        }
+                        val json = JSONObject(rawResp)
+                        val audioPair = TtsAudioUtils.extractOpenAiChatAudio(json)
+                            ?: TtsAudioUtils.extractFirstAudioPart(json.optJSONArray("candidates"))
+                            ?: return@use ChannelAttemptResult(null, "对话接口仅返回文本无音频") to resp.code
+                        val (b64, mime) = audioPair
+                        val rawBytes = Base64.decode(b64, Base64.DEFAULT)
+                        if (rawBytes.size <= 128) {
+                            return@use ChannelAttemptResult(null, "对话音频过短") to resp.code
+                        }
+                        val isEncoded = mime.contains("wav", ignoreCase = true) ||
+                            mime.contains("mp3", ignoreCase = true) ||
+                            mime.contains("mpeg", ignoreCase = true)
+                        val outBytes = if (isEncoded && !mime.contains("L16", ignoreCase = true)) {
+                            rawBytes
+                        } else {
+                            TtsAudioUtils.pcmToWavBytes(rawBytes, sampleRate = 24000)
+                        }
+                        val ext = if (mime.contains("mpeg", true) || mime.contains("mp3", true)) "mp3" else "wav"
+                        val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
+                        val outFile = File(cacheDir, "gemini_oai_tts_${messageId.take(8)}_${System.currentTimeMillis()}.$ext")
+                        FileOutputStream(outFile).use { it.write(outBytes) }
+                        ChannelAttemptResult(outFile, "") to resp.code
+                    }
+                }.getOrElse { err ->
+                    ChannelAttemptResult(null, "对话音频异常(${err.javaClass.simpleName})") to -1
+                }
+
+                if (attempt.first.file != null) return attempt.first
+                lastReason = attempt.first.diagnostic
+                val code = attempt.second
+                if (code == 404 || code == 401 || code == 403 || lastReason.contains("Invalid model", true)) {
+                    abortRestOfVariants = true
+                    break
+                }
+            }
+            if (abortRestOfVariants) break
         }
         return ChannelAttemptResult(null, lastReason.ifBlank { "对话音频不支持" })
     }
@@ -685,20 +719,8 @@ class TtsManager(
         return ChannelAttemptResult(null, lastReason.ifBlank { "Speech接口不支持" })
     }
 
-    private fun extractShortReason(rawBody: String): String {
-        if (rawBody.isBlank()) return ""
-        val parsed = runCatching {
-            val obj = JSONObject(rawBody)
-            obj.optJSONObject("error")?.optString("message").orEmpty()
-                .ifBlank { obj.optString("message") }
-                .ifBlank { obj.optString("detail") }
-        }.getOrDefault("")
-        val clean = parsed.ifBlank { rawBody.replace(Regex("<[^>]+>"), " ") }
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(48)
-        return if (clean.isNotBlank()) "($clean)" else ""
-    }
+    private fun extractShortReason(rawBody: String): String =
+        TtsAudioUtils.extractErrorMessage(rawBody, maxChars = 160)
 
     private fun speakWithOpenAiCompatible(
         messageId: String,
