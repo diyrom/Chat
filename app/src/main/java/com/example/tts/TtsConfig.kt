@@ -10,9 +10,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 enum class TtsEngineType(val displayName: String, val subtitle: String) {
-    GEMINI_TTS("Gemini 真人语音", "自动跟随接口管理的 Gemini / 中转代理 · 失败时自动回退本机"),
-    OPENAI_COMPATIBLE("开源神经语音", "支持 CosyVoice2、Kokoro、Fish Speech、ChatTTS、OpenAI"),
-    ANDROID_ENHANCED("本机系统语音", "免费离线 · 音质取决于手机已安装的语音包")
+    GEMINI_TTS("Gemini 真人语音", "自动跟随接口管理的 Gemini / 中转代理 · 失败时优先回退离线神经语音"),
+    SHERPA_LOCAL_TTS("离线神经语音 (Kokoro)", "100% 离线开源 · 自然中文人声 · 永久免费无网络限制"),
+    OPENAI_COMPATIBLE("云端开源语音", "支持 CosyVoice2、Kokoro-FastAPI、Fish Speech、OpenAI"),
+    ANDROID_ENHANCED("本机系统语音", "免下载离线 · 音质取决于手机自带语音包")
 }
 
 enum class TtsToneStyle(

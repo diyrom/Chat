@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
 fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
+    val sherpaTtsState by viewModel.sherpaTtsState.collectAsStateWithLifecycle()
     val sherpaState by viewModel.sherpaState.collectAsStateWithLifecycle()
     val sttRuntimeStatus by viewModel.sttRuntimeStatus.collectAsStateWithLifecycle()
     val liveCallState by viewModel.liveCallState.collectAsStateWithLifecycle()
@@ -166,6 +167,12 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onPreviewVoice = { viewModel.previewVoice() },
                         onRetryVoiceAfterResetCooldown = viewModel::retryVoiceAfterResetCooldown,
                         onStopVoice = viewModel::stopSpeaking,
+                        sherpaTtsState = sherpaTtsState,
+                        onSherpaTtsSpeakerChange = viewModel::updateSherpaTtsSpeakerId,
+                        onSherpaTtsDownloadConfigChange = viewModel::updateSherpaTtsDownloadConfig,
+                        onDownloadSherpaTts = viewModel::downloadSherpaTtsModel,
+                        onCancelSherpaTtsDownload = viewModel::cancelSherpaTtsDownload,
+                        onDeleteSherpaTtsModel = viewModel::deleteSherpaTtsModel,
                         sherpaState = sherpaState,
                         sttRuntimeStatus = sttRuntimeStatus,
                         onSttModeChange = viewModel::updateSttMode,
