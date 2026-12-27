@@ -5,7 +5,6 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import com.example.data.model.ProviderConfig
 import com.example.speech.SttAudioUtils
 import com.example.speech.SttEngineCoordinator
 import com.example.speech.SttMode
@@ -69,17 +68,14 @@ data class LiveCallUiState(
 /**
  * Orchestrates continuous hands-free AI Voice / Video Call sessions:
  * - Native 16kHz AudioRecord + energy VAD loop (no third-party speech SDK required)
- * - Routes utterances through SttEngineCoordinator (Gemini proxy quota cascade -> local Sherpa-ONNX)
+ * - Routes utterances through local SttEngineCoordinator (Sherpa-ONNX offline model)
  * - Captures latest camera frame in Video Call mode for species/object/problem recognition
  * - Auto-plays AI replies via TtsManager and supports instant barge-in interruption
  */
 class LiveCallController(
     private val context: Context,
     private val sttCoordinator: SttEngineCoordinator,
-    private val providersProvider: () -> List<ProviderConfig>,
-    private val activeProviderIdProvider: () -> String?,
     private val sttModeProvider: () -> SttMode,
-    private val preferredSttProviderIdProvider: () -> String?,
     private val languageModeProvider: () -> VoiceLanguageMode,
     private val onSendTurnToAi: suspend (
         userPrompt: String,
@@ -446,9 +442,6 @@ class LiveCallController(
                 pcmShorts = pcmShorts,
                 mode = sttModeProvider(),
                 languageMode = languageModeProvider(),
-                providers = providersProvider(),
-                activeProviderId = activeProviderIdProvider(),
-                preferredSttProviderId = preferredSttProviderIdProvider(),
                 onStatus = { msg -> _state.update { it.copy(statusDetail = msg) } }
             )
 

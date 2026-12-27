@@ -10,7 +10,6 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import com.example.data.model.ProviderConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,18 +43,14 @@ data class VoiceInputState(
 )
 
 /**
- * Unified voice input controller supporting:
- * 1. Gemini Reverse Proxy STT (multi-node automatic 429/quota failover)
- * 2. Local Offline Open-Source Sherpa-ONNX (SenseVoice) via native AudioRecord (zero third-party dependency)
- * 3. Optional Android native SpeechRecognizer mode/fallback
+ * Local voice input controller supporting:
+ * 1. Local Offline Open-Source Sherpa-ONNX (SenseVoice) via native AudioRecord
+ * 2. Android native SpeechRecognizer mode / automatic fallback when offline pack is missing
  */
 class VoiceInputController(
     context: Context,
     private val sttCoordinator: SttEngineCoordinator,
-    private val providersProvider: () -> List<ProviderConfig>,
-    private val activeProviderIdProvider: () -> String?,
     private val sttModeProvider: () -> SttMode,
-    private val preferredSttProviderIdProvider: () -> String?,
     private val onNotice: (String) -> Unit = {},
     private val onFinalResult: (String) -> Unit
 ) {
@@ -97,7 +92,12 @@ class VoiceInputController(
 
     fun start(mode: VoiceLanguageMode = _state.value.languageMode) {
         val sttMode = sttModeProvider()
-        if (sttMode == SttMode.SYSTEM_NATIVE || sttCoordinator.shouldBypassCloudToSystem(sttMode)) {
+        if (sttMode == SttMode.SYSTEM_NATIVE) {
+            startSystemRecognizer(mode)
+            return
+        }
+        if (!sttCoordinator.sherpaManager.isModelReady() && isSystemSpeechAvailable()) {
+            onNotice("本地 Sherpa-ONNX 离线包尚未下载，已使用本机系统语音（可在设置中下载离线包）")
             startSystemRecognizer(mode)
             return
         }
@@ -139,10 +139,8 @@ class VoiceInputController(
         synchronized(chunksLock) { recordedChunks.clear() }
         audioRecord = recorder
         val modeLabel = when (sttMode) {
-            SttMode.AUTO_CASCADE -> "智能接力 (Gemini/Sherpa)"
-            SttMode.GEMINI_PROXY_ONLY -> "Gemini 代理转写"
             SttMode.SHERPA_LOCAL -> "本地开源 Sherpa-ONNX"
-            SttMode.SYSTEM_NATIVE -> "系统语音"
+            SttMode.SYSTEM_NATIVE -> "本机系统语音"
         }
 
         _state.update {
@@ -220,7 +218,7 @@ class VoiceInputController(
 
     fun stop() {
         val sttMode = sttModeProvider()
-        if (sttMode == SttMode.SYSTEM_NATIVE || sttCoordinator.shouldBypassCloudToSystem(sttMode)) {
+        if (sttMode == SttMode.SYSTEM_NATIVE || (!sttCoordinator.sherpaManager.isModelReady() && systemRecognizer != null)) {
             runCatching { systemRecognizer?.stopListening() }
             _state.update { it.copy(isListening = false, rmsDb = 0f) }
             return
@@ -268,9 +266,6 @@ class VoiceInputController(
                 pcmShorts = pcmShorts,
                 mode = mode,
                 languageMode = lang,
-                providers = providersProvider(),
-                activeProviderId = activeProviderIdProvider(),
-                preferredSttProviderId = preferredSttProviderIdProvider(),
                 onStatus = { status ->
                     _state.update { it.copy(statusHint = status) }
                 }
@@ -292,24 +287,14 @@ class VoiceInputController(
                     onFinalResult(result.text)
                 }
                 is SttTranscribeResult.Failure -> {
-                    if (mode == SttMode.AUTO_CASCADE &&
-                        result.suggestSystemFallback &&
-                        !sttCoordinator.sherpaManager.isModelReady() &&
-                        isSystemSpeechAvailable()
-                    ) {
-                        sttCoordinator.pinLocalSystemFallback("云端代理不可用，已自动锁定本机系统语音（不再重复试错云端）")
-                        onNotice("云端代理不可用，已固定切换为本机系统语音，请再说一句")
-                        startSystemRecognizer(lang)
-                    } else {
-                        _state.update {
-                            it.copy(
-                                isProcessing = false,
-                                statusHint = "",
-                                errorMessage = result.message,
-                                suggestDownloadSherpa = result.suggestDownloadSherpa,
-                                needsSystemFallback = result.suggestSystemFallback
-                            )
-                        }
+                    _state.update {
+                        it.copy(
+                            isProcessing = false,
+                            statusHint = "",
+                            errorMessage = result.message,
+                            suggestDownloadSherpa = result.suggestDownloadSherpa,
+                            needsSystemFallback = result.suggestSystemFallback
+                        )
                     }
                 }
             }
@@ -359,7 +344,7 @@ class VoiceInputController(
                 it.copy(
                     isListening = false,
                     needsSystemFallback = true,
-                    errorMessage = "当前设备未检测到默认系统语音识别服务，可切回「智能接力」或下载「本地 Sherpa-ONNX」"
+                    errorMessage = "当前设备未检测到默认系统语音识别服务，请前往「偏好设置」下载「本地 Sherpa-ONNX」离线包"
                 )
             }
             return
@@ -433,9 +418,7 @@ class VoiceInputController(
                 )
             }
             if (best.isNotEmpty()) {
-                if (sttModeProvider() == SttMode.AUTO_CASCADE) {
-                    sttCoordinator.pinLocalSystemFallback("已自动锁定本机可用系统语音，后续直连不再跳转云端")
-                }
+                sttCoordinator.recordSystemSpeechSuccess()
                 onFinalResult(best)
             }
         }
@@ -474,7 +457,7 @@ class VoiceInputController(
             SpeechRecognizer.ERROR_CLIENT -> null to false
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请先授予麦克风录音权限" to false
             SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                "系统语音网络连接失败，建议切为「智能接力」或「本地 Sherpa-ONNX」" to false
+                "系统语音网络连接失败，建议下载并切至「本地 Sherpa-ONNX」离线包" to false
             SpeechRecognizer.ERROR_NO_MATCH -> "未听清您说的话，请靠近麦克风重试" to false
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "语音服务繁忙，请稍后再试" to false
             SpeechRecognizer.ERROR_SERVER -> "语音识别服务器暂不可用" to false

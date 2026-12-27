@@ -69,40 +69,53 @@ class TtsManager(
     private var totalUtterances = 0
     private var completedUtterances = 0
     private var pendingAndroidTask: (() -> Unit)? = null
+    private var engineInitFailed = false
 
     init {
         initAndroidTts()
     }
 
     private fun initAndroidTts() {
+        engineInitFailed = false
+        runCatching {
+            androidTts?.shutdown()
+        }
         runCatching {
             androidTts = TextToSpeech(appContext) { status ->
-                val ok = status == TextToSpeech.SUCCESS
-                if (ok) {
-                    val voices = loadInstalledVoices()
-                    _state.update { it.copy(engineReady = true, availableVoices = voices) }
-                    pendingAndroidTask?.invoke()
-                    pendingAndroidTask = null
-                } else {
-                    _state.update { it.copy(engineReady = false) }
+                scope.launch {
+                    val ok = status == TextToSpeech.SUCCESS
+                    if (ok) {
+                        engineInitFailed = false
+                        val voices = loadInstalledVoices()
+                        _state.update { it.copy(engineReady = true, availableVoices = voices) }
+                        val task = pendingAndroidTask
+                        pendingAndroidTask = null
+                        task?.invoke()
+                    } else {
+                        engineInitFailed = true
+                        _state.update { it.copy(engineReady = false) }
+                        val hadPending = pendingAndroidTask != null
+                        pendingAndroidTask = null
+                        if (hadPending) {
+                            resetIdleState()
+                            onError("本机系统语音引擎初始化失败，请检查系统设置中的文字转语音服务（如讯飞或 Google TTS）")
+                        }
+                    }
                 }
             }.apply {
                 setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        _state.update { it.copy(isSpeaking = true, isSynthesizing = false) }
+                        scope.launch {
+                            _state.update { it.copy(isSpeaking = true, isSynthesizing = false) }
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
                         if (utteranceId != null && !utteranceId.startsWith("silence_")) {
-                            completedUtterances++
-                            if (completedUtterances >= totalUtterances) {
-                                _state.update {
-                                    it.copy(
-                                        isSpeaking = false,
-                                        isSynthesizing = false,
-                                        activeMessageId = null,
-                                        currentStatusText = ""
-                                    )
+                            scope.launch {
+                                completedUtterances++
+                                if (completedUtterances >= totalUtterances) {
+                                    resetIdleState()
                                 }
                             }
                         }
@@ -110,16 +123,27 @@ class TtsManager(
 
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
-                        _state.update {
-                            it.copy(
-                                isSpeaking = false,
-                                isSynthesizing = false,
-                                activeMessageId = null,
-                                currentStatusText = ""
-                            )
+                        scope.launch {
+                            resetIdleState()
+                            onError("本机语音朗读失败，请检查系统语音包或切换音色")
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        scope.launch {
+                            resetIdleState()
+                            onError("本机语音朗读失败 (错误码 $errorCode)，请检查系统语音引擎设置")
                         }
                     }
                 })
+            }
+        }.onFailure { err ->
+            engineInitFailed = true
+            _state.update { it.copy(engineReady = false) }
+            if (pendingAndroidTask != null) {
+                pendingAndroidTask = null
+                resetIdleState()
+                onError("无法启动系统语音引擎：${err.message ?: "未知错误"}")
             }
         }
     }
@@ -430,11 +454,12 @@ class TtsManager(
         toneStyle: TtsToneStyle
     ): ChannelAttemptResult {
         val ttsModels = buildList {
-            candidate.availableModels.filter {
-                it.contains("gemini", true) && it.contains("tts", true)
-            }.forEach { add(it) }
+            candidate.availableModels
+                .filter { it.contains("gemini", true) && it.contains("tts", true) }
+                .sortedByDescending { it }
+                .forEach { add(it) }
             add(GeminiTtsVoices.DEFAULT_MODEL)
-        }.distinct().take(2)
+        }.distinct().take(4)
 
         val root = TtsAudioUtils.extractProxyRoot(candidate.baseUrl)
         val promptText = "${toneStyle.geminiInstruction}\n\n${naturalText.take(2800)}"
@@ -555,24 +580,23 @@ class TtsManager(
         toneStyle: TtsToneStyle
     ): ChannelAttemptResult {
         val chatModels = buildList {
-            candidate.availableModels.filter {
-                it.contains("gemini", true) && (it.contains("tts", true) || it.contains("audio", true))
-            }.forEach { add(it) }
+            candidate.availableModels
+                .filter { it.contains("gemini", true) && (it.contains("tts", true) || it.contains("audio", true)) }
+                .sortedByDescending { it }
+                .forEach { add(it) }
             add(GeminiTtsVoices.DEFAULT_MODEL)
-        }.distinct().take(2)
+        }.distinct().take(4)
 
         val endpoint = UrlResolver.openAiChatUrl(candidate.baseUrl)
         val promptText = "${toneStyle.geminiInstruction}\n\n${naturalText.take(2800)}"
-        // Google's OpenAI-compatible audio endpoint strictly requires lowercase voice IDs:
-        // [zephyr, puck, charon, kore, fenrir, leda, orus, aoede]
+        // Google's OpenAI-compatible audio endpoint strictly requires lowercase voice IDs
+        // and supports only "wav" format (not "pcm16").
         val geminiLowerVoice = voiceName.trim().lowercase().ifBlank { "aoede" }
         var lastReason = ""
 
         val payloadVariants = listOf(
             Triple(listOf("audio"), geminiLowerVoice, "wav"),
-            Triple(listOf("audio"), geminiLowerVoice, "pcm16"),
-            Triple(listOf("text", "audio"), geminiLowerVoice, "wav"),
-            Triple(listOf("text", "audio"), geminiLowerVoice, "pcm16")
+            Triple(listOf("text", "audio"), geminiLowerVoice, "wav")
         )
 
         for (model in chatModels) {
@@ -657,10 +681,14 @@ class TtsManager(
         speechRate: Float
     ): ChannelAttemptResult {
         val endpoint = TtsAudioUtils.buildOpenAiSpeechEndpoint(candidate.baseUrl)
-        val ttsModel = candidate.availableModels.firstOrNull {
-            it.contains("tts", ignoreCase = true)
-        } ?: GeminiTtsVoices.DEFAULT_MODEL
-        val modelsToTry = listOf(ttsModel, "tts-1").distinct()
+        val discoveredTtsModels = candidate.availableModels
+            .filter { it.contains("tts", ignoreCase = true) }
+            .sortedByDescending { it }
+        // Never send bogus "tts-1" to Gemini proxies (triggers HTTP 404 models/tts-1 is not found).
+        val modelsToTry = buildList {
+            discoveredTtsModels.forEach { add(it) }
+            add(GeminiTtsVoices.DEFAULT_MODEL)
+        }.distinct().take(3)
         var lastReason = ""
 
         for (model in modelsToTry) {
@@ -673,7 +701,7 @@ class TtsManager(
                 put("model", model)
                 put("input", naturalText.take(3500))
                 put("voice", resolvedVoice)
-                put("response_format", "mp3")
+                put("response_format", "wav")
                 put("speed", speechRate.coerceIn(0.6f, 1.6f).toDouble())
             }
             val reqBuilder = Request.Builder()
@@ -798,50 +826,79 @@ class TtsManager(
         val runTask = {
             val tts = androidTts
             if (tts == null) {
-                onError("系统语音引擎初始化失败")
+                resetIdleState()
+                onError("系统语音引擎初始化失败，请检查系统文字转语音服务")
             } else {
                 val sampleText = segments.first().text
                 val hasChinese = sampleText.any { it.code in 0x4E00..0x9FFF }
-                val targetLang = if (hasChinese) Locale.SIMPLIFIED_CHINESE else Locale.US
-                tts.language = targetLang
-
-                val chosenVoice = pickBestVoice(tts, voiceName, hasChinese)
-                if (chosenVoice != null) {
-                    runCatching { tts.voice = chosenVoice }
+                val candidates = if (hasChinese) {
+                    listOf(Locale.SIMPLIFIED_CHINESE, Locale.CHINA, Locale.CHINESE, Locale.getDefault())
+                } else {
+                    listOf(Locale.US, Locale.ENGLISH, Locale.getDefault())
                 }
-
-                tts.setSpeechRate(speechRate.coerceIn(0.6f, 1.6f))
-                tts.setPitch(pitch.coerceIn(0.75f, 1.25f))
-
-                totalUtterances = segments.size
-                completedUtterances = 0
-                _state.update {
-                    it.copy(
-                        isSpeaking = true,
-                        isSynthesizing = false,
-                        activeMessageId = messageId,
-                        currentStatusText = "正在本机自然朗读..."
-                    )
-                }
-
-                segments.forEachIndexed { idx, seg ->
-                    val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                    val params = Bundle().apply {
-                        putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "msg_${messageId}_$idx")
+                var langOk = false
+                for (loc in candidates) {
+                    val code = runCatching { tts.setLanguage(loc) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                    if (code != TextToSpeech.LANG_MISSING_DATA && code != TextToSpeech.LANG_NOT_SUPPORTED) {
+                        langOk = true
+                        break
                     }
-                    tts.speak(seg.text, mode, params, "msg_${messageId}_$idx")
-                    if (idx < segments.lastIndex && seg.pauseAfterMs > 0L) {
-                        tts.playSilentUtterance(
-                            seg.pauseAfterMs,
-                            TextToSpeech.QUEUE_ADD,
-                            "silence_${messageId}_$idx"
+                }
+                if (!langOk) {
+                    resetIdleState()
+                    onError("当前设备缺少对应语言语音包，请在系统设置→文字转语音中下载中文语音包")
+                } else {
+                    val chosenVoice = pickBestVoice(tts, voiceName, hasChinese)
+                    if (chosenVoice != null) {
+                        runCatching { tts.voice = chosenVoice }
+                    }
+
+                    tts.setSpeechRate(speechRate.coerceIn(0.6f, 1.6f))
+                    tts.setPitch(pitch.coerceIn(0.75f, 1.25f))
+
+                    totalUtterances = segments.size
+                    completedUtterances = 0
+                    _state.update {
+                        it.copy(
+                            isSpeaking = true,
+                            isSynthesizing = false,
+                            activeMessageId = messageId,
+                            currentStatusText = "正在本机自然朗读..."
                         )
+                    }
+
+                    var anyQueued = false
+                    var speakFailed = false
+                    segments.forEachIndexed { idx, seg ->
+                        val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                        val params = Bundle().apply {
+                            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "msg_${messageId}_$idx")
+                        }
+                        val speakResult = runCatching {
+                            tts.speak(seg.text, mode, params, "msg_${messageId}_$idx")
+                        }.getOrDefault(TextToSpeech.ERROR)
+                        if (speakResult == TextToSpeech.ERROR) {
+                            speakFailed = true
+                        } else {
+                            anyQueued = true
+                        }
+                        if (!speakFailed && idx < segments.lastIndex && seg.pauseAfterMs > 0L) {
+                            tts.playSilentUtterance(
+                                seg.pauseAfterMs,
+                                TextToSpeech.QUEUE_ADD,
+                                "silence_${messageId}_$idx"
+                            )
+                        }
+                    }
+                    if (!anyQueued || speakFailed) {
+                        resetIdleState()
+                        onError("本机语音引擎播放失败，请确认系统文字转语音服务可用（如讯飞或 Google TTS）")
                     }
                 }
             }
         }
 
-        if (_state.value.engineReady) {
+        if (_state.value.engineReady && androidTts != null) {
             runTask()
         } else {
             pendingAndroidTask = runTask
@@ -849,8 +906,11 @@ class TtsManager(
                 it.copy(
                     isSynthesizing = true,
                     activeMessageId = messageId,
-                    currentStatusText = "正在准备语音引擎..."
+                    currentStatusText = "正在准备本机语音引擎..."
                 )
+            }
+            if (engineInitFailed || androidTts == null) {
+                initAndroidTts()
             }
         }
     }

@@ -167,16 +167,8 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onStopVoice = viewModel::stopSpeaking,
                         sherpaState = sherpaState,
                         sttRuntimeStatus = sttRuntimeStatus,
-                        sttCandidates = viewModel.geminiSttCandidates(
-                            providers = state.providers,
-                            activeProviderId = state.activeProvider?.id,
-                            preferredProviderId = state.preferences.preferredSttProviderId
-                        ),
-                        sttQuotaTracker = viewModel.sttCoordinator.quotaTracker,
                         onSttModeChange = viewModel::updateSttMode,
                         onSttLanguageChange = viewModel::updateSttLanguageMode,
-                        onPreferredSttProviderChange = viewModel::updatePreferredSttProvider,
-                        onResetSttQuotas = viewModel::resetSttQuotas,
                         onSherpaDownloadConfigChange = viewModel::updateSherpaDownloadConfig,
                         onDownloadOrUpdateSherpa = viewModel::downloadOrUpdateSherpaModel,
                         onCheckSherpaUpdate = viewModel::checkSherpaModelUpdate,

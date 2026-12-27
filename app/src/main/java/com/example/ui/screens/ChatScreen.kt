@@ -229,25 +229,18 @@ fun ChatScreen(
         }
     }
 
-    val latestProviders by rememberUpdatedState(state.providers)
-    val latestActiveProviderId by rememberUpdatedState(state.activeProvider?.id)
     val latestSttMode by rememberUpdatedState(state.preferences.sttMode)
-    val latestPreferredSttProviderId by rememberUpdatedState(state.preferences.preferredSttProviderId)
 
     val voiceController = remember(context, sttCoordinator) {
         VoiceInputController(
             context = context,
             sttCoordinator = sttCoordinator,
-            providersProvider = { latestProviders },
-            activeProviderIdProvider = { latestActiveProviderId },
             sttModeProvider = { latestSttMode },
-            preferredSttProviderIdProvider = { latestPreferredSttProviderId },
             onNotice = onShowToast,
             onFinalResult = { spoken -> appendRecognizedText(spoken) }
         )
     }
     var voiceState by remember { mutableStateOf(VoiceInputState()) }
-    val sttRuntimeStatus by sttCoordinator.status.collectAsStateWithLifecycle()
     LaunchedEffect(voiceController) {
         voiceController.state.collect { voiceState = it }
     }
@@ -267,9 +260,7 @@ fun ChatScreen(
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val best = matches?.firstOrNull().orEmpty()
             if (best.isNotBlank()) {
-                if (state.preferences.sttMode == SttMode.AUTO_CASCADE) {
-                    sttCoordinator.pinLocalSystemFallback("已自动锁定本机可用系统语音，后续直连不再跳转云端")
-                }
+                sttCoordinator.recordSystemSpeechSuccess()
                 appendRecognizedText(best)
             }
         }
@@ -301,7 +292,7 @@ fun ChatScreen(
 
     fun startVoiceRecognition() {
         val useSystemIntentFallback =
-            (state.preferences.sttMode == SttMode.SYSTEM_NATIVE || sttCoordinator.shouldBypassCloudToSystem(state.preferences.sttMode)) &&
+            (state.preferences.sttMode == SttMode.SYSTEM_NATIVE || !sttCoordinator.sherpaManager.isModelReady()) &&
                 !voiceController.isSystemSpeechAvailable()
         if (!useSystemIntentFallback) {
             voiceController.start(state.preferences.sttLanguageMode)
@@ -309,7 +300,7 @@ fun ChatScreen(
             runCatching {
                 systemSpeechLauncher.launch(VoiceInputController.buildRecognizerIntent(state.preferences.sttLanguageMode))
             }.onFailure {
-                onShowToast("当前设备未安装系统语音组件，可切到「智能接力」或「本地 Sherpa-ONNX」")
+                onShowToast("当前设备未安装系统语音组件，请前往「偏好设置」下载「本地 Sherpa-ONNX」离线包")
             }
         }
     }
@@ -713,22 +704,13 @@ fun ChatScreen(
                     VoiceListeningBar(
                         voiceState = voiceState,
                         sttMode = state.preferences.sttMode,
-                        isPinnedLocal = sttRuntimeStatus.isPinnedLocal,
                         onSttModeChange = { mode ->
-                            if (mode == SttMode.GEMINI_PROXY_ONLY) {
-                                sttCoordinator.resetQuotas()
-                            }
                             onSttModeChange(mode)
                             voiceController.clearError()
                         },
                         onLanguageChange = { mode ->
                             onSttLanguageChange(mode)
                             voiceController.setLanguageMode(mode)
-                        },
-                        onRetestCloud = {
-                            sttCoordinator.resetQuotas()
-                            voiceController.clearError()
-                            onShowToast("已清除云端节点冷却，下次说话将重新测试 Gemini 代理")
                         },
                         onOpenSherpaSettings = {
                             voiceController.clearError()
@@ -1588,10 +1570,8 @@ private fun StreamingPulseDots() {
 private fun VoiceListeningBar(
     voiceState: VoiceInputState,
     sttMode: SttMode,
-    isPinnedLocal: Boolean,
     onSttModeChange: (SttMode) -> Unit,
     onLanguageChange: (VoiceLanguageMode) -> Unit,
-    onRetestCloud: () -> Unit,
     onOpenSherpaSettings: () -> Unit,
     onOpenSystemFallback: () -> Unit,
     onStopOrDismiss: () -> Unit
@@ -1685,13 +1665,6 @@ private fun VoiceListeningBar(
                         selected = sttMode == mode,
                         onClick = { onSttModeChange(mode) },
                         label = { Text(mode.shortLabel, fontSize = 11.sp) }
-                    )
-                }
-                if (isPinnedLocal || voiceState.errorMessage != null) {
-                    FilterChip(
-                        selected = false,
-                        onClick = onRetestCloud,
-                        label = { Text("重测云端", fontSize = 11.sp) }
                     )
                 }
             }

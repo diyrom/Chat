@@ -41,8 +41,6 @@ import com.example.data.model.ApiProtocol
 import com.example.call.LiveCallController
 import com.example.call.LiveCallMode
 import com.example.call.LiveCallUiState
-import com.example.speech.GeminiSttCandidate
-import com.example.speech.GeminiSttResolver
 import com.example.speech.SherpaDownloadSource
 import com.example.speech.SherpaModelUiState
 import com.example.speech.SttEngineCoordinator
@@ -147,10 +145,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     val liveCallController = LiveCallController(
         context = application,
         sttCoordinator = sttCoordinator,
-        providersProvider = { _uiState.value.providers },
-        activeProviderIdProvider = { _uiState.value.activeProvider?.id },
         sttModeProvider = { _uiState.value.preferences.sttMode },
-        preferredSttProviderIdProvider = { _uiState.value.preferences.preferredSttProviderId },
         languageModeProvider = { _uiState.value.preferences.sttLanguageMode },
         onSendTurnToAi = { prompt, imageFile, isAutoScan, onStatusUpdate ->
             sendLiveCallTurn(prompt, imageFile, isAutoScan, onStatusUpdate)
@@ -399,7 +394,6 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             // Reset auth/failure exclusions after the user edits/updates this provider's key or URL
             authFailedProviderIds.remove(saved.id)
             failedVideoProviderIds.remove(saved.id)
-            sttCoordinator.onProviderUpdated(saved.id)
             failedKeysByConversation.values.forEach { set ->
                 set.removeAll { it.startsWith("${saved.id}::") }
             }
@@ -1780,38 +1774,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     // Speech-to-Text (STT) & Local Sherpa-ONNX Controls
-    fun geminiSttCandidates(
-        providers: List<ProviderConfig> = _uiState.value.providers,
-        activeProviderId: String? = _uiState.value.activeProvider?.id,
-        preferredProviderId: String? = _uiState.value.preferences.preferredSttProviderId
-    ): List<GeminiSttCandidate> {
-        return GeminiSttResolver.rankCandidates(
-            providers = providers,
-            activeProviderId = activeProviderId,
-            preferredProviderId = preferredProviderId,
-            quotaTracker = sttCoordinator.quotaTracker
-        )
-    }
-
     fun updateSttMode(mode: SttMode) {
-        if (mode == SttMode.GEMINI_PROXY_ONLY) {
-            sttCoordinator.clearPinnedLocal()
-        }
         viewModelScope.launch { repository.preferencesStore.setSttMode(mode) }
     }
 
     fun updateSttLanguageMode(mode: VoiceLanguageMode) {
         viewModelScope.launch { repository.preferencesStore.setSttLanguageMode(mode) }
-    }
-
-    fun updatePreferredSttProvider(providerId: String) {
-        sttCoordinator.clearPinnedLocal()
-        viewModelScope.launch { repository.preferencesStore.setPreferredSttProviderId(providerId) }
-    }
-
-    fun resetSttQuotas() {
-        sttCoordinator.resetQuotas()
-        showToast("已重置云端代理冷却状态，下次可重新尝试云端语音")
     }
 
     fun updateSherpaDownloadConfig(source: SherpaDownloadSource, customUrl: String) {

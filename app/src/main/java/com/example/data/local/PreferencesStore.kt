@@ -43,8 +43,7 @@ data class AppPreferences(
     val ttsGeminiVoice: String = "Aoede",
     val ttsToneStyle: String = "NATURAL",
     // Speech-to-Text (STT) Preferences
-    val sttMode: SttMode = SttMode.AUTO_CASCADE,
-    val preferredSttProviderId: String = "",
+    val sttMode: SttMode = SttMode.SHERPA_LOCAL,
     val sherpaDownloadSource: SherpaDownloadSource = SherpaDownloadSource.AUTO_RACE,
     val sherpaCustomUrl: String = "",
     val sttLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO_ZH_EN
@@ -74,7 +73,6 @@ class PreferencesStore(private val context: Context) {
     private val keyTtsToneStyle = stringPreferencesKey("tts_tone_style")
 
     private val keySttMode = stringPreferencesKey("stt_mode")
-    private val keyPreferredSttProviderId = stringPreferencesKey("preferred_stt_provider_id")
     private val keySherpaSource = stringPreferencesKey("sherpa_download_source")
     private val keySherpaCustomUrl = stringPreferencesKey("sherpa_custom_url")
     private val keySttLanguageMode = stringPreferencesKey("stt_language_mode")
@@ -107,9 +105,8 @@ class PreferencesStore(private val context: Context) {
             ttsGeminiVoice = prefs[keyTtsGeminiVoice] ?: "Aoede",
             ttsToneStyle = prefs[keyTtsToneStyle] ?: "NATURAL",
             sttMode = runCatching {
-                SttMode.valueOf(prefs[keySttMode] ?: SttMode.AUTO_CASCADE.name)
-            }.getOrDefault(SttMode.AUTO_CASCADE),
-            preferredSttProviderId = prefs[keyPreferredSttProviderId].orEmpty(),
+                SttMode.valueOf(prefs[keySttMode] ?: SttMode.SHERPA_LOCAL.name)
+            }.getOrDefault(SttMode.SHERPA_LOCAL),
             sherpaDownloadSource = runCatching {
                 SherpaDownloadSource.valueOf(prefs[keySherpaSource] ?: SherpaDownloadSource.AUTO_RACE.name)
             }.getOrDefault(SherpaDownloadSource.AUTO_RACE),
@@ -200,10 +197,6 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setSttMode(mode: SttMode) {
         context.dataStore.edit { it[keySttMode] = mode.name }
-    }
-
-    suspend fun setPreferredSttProviderId(providerId: String) {
-        context.dataStore.edit { it[keyPreferredSttProviderId] = providerId }
     }
 
     suspend fun setSherpaDownloadConfig(source: SherpaDownloadSource, customUrl: String) {
