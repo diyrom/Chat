@@ -169,12 +169,30 @@ fun SttSettingsCard(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        if (sttRuntimeStatus.coolingProvidersCount > 0 || sttQuotaHasCooldown(sttCandidates, quotaTracker)) {
+                        if (sttRuntimeStatus.isPinnedLocal ||
+                            sttRuntimeStatus.coolingProvidersCount > 0 ||
+                            sttQuotaHasCooldown(sttCandidates, quotaTracker)
+                        ) {
                             TextButton(onClick = onResetSttQuotas) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("重置额度冷却")
+                                Text(if (sttRuntimeStatus.isPinnedLocal) "恢复云端检测" else "重置冷却")
                             }
+                        }
+                    }
+
+                    if (sttRuntimeStatus.isPinnedLocal && sttRuntimeStatus.pinnedReason.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = sttRuntimeStatus.pinnedReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
                         }
                     }
 
@@ -185,7 +203,7 @@ fun SttSettingsCard(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "暂未检测到 Gemini 代理节点；在「智能接力」模式下将直接调用本地开源 Sherpa-ONNX。",
+                                text = "暂未检测到 Gemini 代理节点；在「智能接力」模式下将直接调用本地可用语音。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.padding(12.dp)
@@ -202,15 +220,17 @@ fun SttSettingsCard(
                                 label = { Text("自动优选顺序") }
                             )
                             sttCandidates.forEach { c ->
+                                val slot = quotaTracker.getSlotStatus(c.providerId)
                                 val isCooling = quotaTracker.isCoolingDown(c.providerId)
+                                val tag = when {
+                                    !isCooling -> c.providerName
+                                    slot?.state == com.example.speech.SttProxyHealthState.UNAVAILABLE -> "${c.providerName} (不可用已跳过)"
+                                    else -> "${c.providerName} (额度冷却)"
+                                }
                                 FilterChip(
                                     selected = preferences.preferredSttProviderId == c.providerId,
                                     onClick = { onPreferredSttProviderChange(c.providerId) },
-                                    label = {
-                                        Text(
-                                            if (isCooling) "${c.providerName} (额度冷却)" else c.providerName
-                                        )
-                                    }
+                                    label = { Text(tag) }
                                 )
                             }
                         }

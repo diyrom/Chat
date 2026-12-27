@@ -152,8 +152,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         sttModeProvider = { _uiState.value.preferences.sttMode },
         preferredSttProviderIdProvider = { _uiState.value.preferences.preferredSttProviderId },
         languageModeProvider = { _uiState.value.preferences.sttLanguageMode },
-        onSendTurnToAi = { prompt, imageFile, isAutoScan ->
-            sendLiveCallTurn(prompt, imageFile, isAutoScan)
+        onSendTurnToAi = { prompt, imageFile, isAutoScan, onStatusUpdate ->
+            sendLiveCallTurn(prompt, imageFile, isAutoScan, onStatusUpdate)
         },
         onSpeakReply = { turnId, text -> speakMessage(turnId, text) },
         onStopSpeaking = { ttsManager.stop() },
@@ -176,6 +176,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private val failedKeysByConversation = mutableMapOf<String, MutableSet<String>>()
     // Tracks last successful (providerId, model) per conversation to preserve context stability across follow-up turns
     private val lastSuccessfulByConversation = mutableMapOf<String, Pair<String, String>>()
+    private var lastWorkingVoiceCallCandidate: Pair<String, String>? = null
+    private var lastWorkingVideoCallCandidate: Pair<String, String>? = null
     // Tracks providers whose API key returned 401 during this session (cleared when provider is edited/saved)
     private val authFailedProviderIds = mutableSetOf<String>()
     private val failedVideoProviderIds = mutableSetOf<String>()
@@ -397,6 +399,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             // Reset auth/failure exclusions after the user edits/updates this provider's key or URL
             authFailedProviderIds.remove(saved.id)
             failedVideoProviderIds.remove(saved.id)
+            sttCoordinator.onProviderUpdated(saved.id)
             failedKeysByConversation.values.forEach { set ->
                 set.removeAll { it.startsWith("${saved.id}::") }
             }
@@ -1791,6 +1794,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateSttMode(mode: SttMode) {
+        if (mode == SttMode.GEMINI_PROXY_ONLY) {
+            sttCoordinator.clearPinnedLocal()
+        }
         viewModelScope.launch { repository.preferencesStore.setSttMode(mode) }
     }
 
@@ -1799,12 +1805,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updatePreferredSttProvider(providerId: String) {
+        sttCoordinator.clearPinnedLocal()
         viewModelScope.launch { repository.preferencesStore.setPreferredSttProviderId(providerId) }
     }
 
     fun resetSttQuotas() {
         sttCoordinator.resetQuotas()
-        showToast("已重置所有 Gemini 代理的语音额度冷却状态")
+        showToast("已重置云端代理冷却状态，下次可重新尝试云端语音")
     }
 
     fun updateSherpaDownloadConfig(source: SherpaDownloadSource, customUrl: String) {
@@ -1839,60 +1846,78 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     // Live Voice & Video Call Actions
     fun startLiveCall(mode: LiveCallMode) {
-        val (provider, model) = resolveCallProviderAndModel(needsVision = mode == LiveCallMode.VIDEO_CALL)
-        if (provider == null || model.isBlank()) {
+        val candidates = resolveCallCandidates(needsVision = mode == LiveCallMode.VIDEO_CALL)
+        val first = candidates.firstOrNull()
+        if (first == null) {
             showToast("请先在「接口管理」配置一个可用对话或 Gemini 接口")
             return
         }
         stopStreaming()
         ttsManager.stop()
-        liveCallController.startCall(mode, "${provider.name} · $model")
+        liveCallController.startCall(mode, "${first.provider.name} · ${first.model}")
     }
 
-    private fun resolveCallProviderAndModel(needsVision: Boolean): Pair<ProviderConfig?, String> {
+    private fun resolveCallCandidates(needsVision: Boolean): List<RouteCandidate> {
         val state = _uiState.value
         val active = state.activeProvider
         val activeModel = state.activeModel.ifBlank { active?.defaultModel.orEmpty() }
-        if (!needsVision) {
-            return active to activeModel
+        val sticky = if (needsVision) lastWorkingVideoCallCandidate else lastWorkingVoiceCallCandidate
+        val preferredPair = when {
+            sticky != null -> sticky
+            active != null && activeModel.isNotBlank() && (!needsVision || AutoModelRouter.isVisionCapable(activeModel)) ->
+                active.id to activeModel
+            else -> null
         }
-        if (active != null && AutoModelRouter.isVisionCapable(activeModel)) {
-            return active to activeModel
+
+        val taskType = if (needsVision) RouteTaskType.VISION else RouteTaskType.GENERAL_CHAT
+        var ranked = AutoModelRouter.rankCandidates(
+            taskType = taskType,
+            providers = state.providers,
+            activeProviderId = active?.id,
+            healthRecords = healthManager.records.value,
+            excludedProviderIds = authFailedProviderIds,
+            maxCount = 10,
+            preferredProviderId = preferredPair?.first,
+            preferredModel = preferredPair?.second,
+            stickinessBonus = 30
+        )
+        if (ranked.isEmpty()) {
+            ranked = AutoModelRouter.rankCandidates(
+                taskType = taskType,
+                providers = state.providers,
+                activeProviderId = active?.id,
+                healthRecords = emptyMap(),
+                excludedProviderIds = emptySet(),
+                maxCount = 10,
+                preferredProviderId = preferredPair?.first,
+                preferredModel = preferredPair?.second,
+                stickinessBonus = 20
+            )
         }
-        // Automatically locate a vision-capable model (e.g. Gemini Flash) across configured providers
-        val visionStt = geminiSttCandidates().firstOrNull()
-        if (visionStt != null) {
-            val p = state.providers.firstOrNull { it.id == visionStt.providerId }
-            if (p != null) {
-                val m = (listOf(p.defaultModel) + p.availableModels)
-                    .firstOrNull { AutoModelRouter.isVisionCapable(it) }
-                    ?: visionStt.sttModel
-                return p to m
-            }
+        if (needsVision) {
+            val visionOnly = ranked.filter { AutoModelRouter.isVisionCapable(it.model) }
+            if (visionOnly.isNotEmpty()) return visionOnly
         }
-        val anyVisionProvider = state.providers.firstOrNull { p ->
-            p.hasKeyOrLocal && (listOf(p.defaultModel) + p.availableModels).any { AutoModelRouter.isVisionCapable(it) }
-        }
-        val anyVisionModel = anyVisionProvider?.let { p ->
-            (listOf(p.defaultModel) + p.availableModels).firstOrNull { AutoModelRouter.isVisionCapable(it) }
-        }.orEmpty()
-        return (anyVisionProvider ?: active) to anyVisionModel.ifBlank { activeModel }
+        return ranked
     }
 
     private suspend fun sendLiveCallTurn(
         userPrompt: String,
         imageFile: File?,
-        isAutoScan: Boolean
+        isAutoScan: Boolean,
+        onStatusUpdate: (String) -> Unit
     ): Pair<String, String> {
-        val (provider, model) = resolveCallProviderAndModel(needsVision = imageFile != null)
-        if (provider == null || model.isBlank()) {
+        val needsVision = imageFile != null
+        val candidates = resolveCallCandidates(needsVision = needsVision)
+        val first = candidates.firstOrNull()
+        if (first == null) {
             return "请先在接口管理中配置一个支持对话或视觉的模型接口。" to ""
         }
 
         val convId = ensureConversation(
-            titleHint = if (imageFile != null) "实时视频识别通话" else "实时语音通话",
-            providerId = provider.id,
-            modelName = model
+            titleHint = if (needsVision) "实时视频识别通话" else "实时语音通话",
+            providerId = first.provider.id,
+            modelName = first.model
         )
         val now = System.currentTimeMillis()
         val displayUserText = if (isAutoScan) "【自动镜头识别】请识别当前画面并给出解答" else userPrompt
@@ -1939,52 +1964,153 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             append(prefs.globalSystemPrompt.trim())
             append("\n\n当前处于实时语音/视频通话模式：")
             append("请用自然、口语化、像真人打电话一样的简体中文直接回复，尽量控制在 2 到 4 句话内，不要输出 Markdown 标题、表格或冗余代码块。")
-            if (imageFile != null) {
+            if (needsVision) {
                 append("如果附带了实时相机画面，请重点辨识图中的物种（植物/动物/昆虫）、物体或界面报错，给出明确名称/判断以及具体可执行的解决方案或养护/处理建议。")
             }
         }
 
-        val contentSb = StringBuilder()
-        var errMsg: String? = null
-        AiApiClient.streamChat(
-            provider = provider,
-            model = model,
-            history = effectiveHistory,
-            systemPrompt = callSystemPrompt,
-            streamEnabled = false,
-            fastFail = true
-        ).collect { ev ->
-            when (ev) {
-                is StreamEvent.Delta -> contentSb.append(ev.text)
-                is StreamEvent.Error -> errMsg = ev.message
-                else -> Unit
+        val skippedAuthProviders = mutableSetOf<String>()
+        val failedSteps = mutableListOf<String>()
+        var lastError = ""
+
+        for ((index, candidate) in candidates.withIndex()) {
+            if (candidate.provider.id in skippedAuthProviders) continue
+
+            val hasRemaining = candidates.drop(index + 1).any { it.provider.id !in skippedAuthProviders }
+            if (index > 0) {
+                val prevShort = failedSteps.lastOrNull().orEmpty()
+                onStatusUpdate(
+                    if (prevShort.isNotBlank()) {
+                        "$prevShort，正自动切换至「${candidate.provider.name} · ${candidate.model}」…"
+                    } else {
+                        "正自动切换至「${candidate.provider.name} · ${candidate.model}」…"
+                    }
+                )
             }
+
+            val contentSb = StringBuilder()
+            var errMsg: String? = null
+            var firstTokenReceived = false
+            var timedOut = false
+            val timeoutMs = when {
+                !hasRemaining -> 38_000L
+                AutoModelRouter.isReasoningModel(candidate.model) -> 18_000L
+                else -> 12_000L
+            }
+
+            coroutineScope {
+                val collectJob = launch {
+                    AiApiClient.streamChat(
+                        provider = candidate.provider,
+                        model = candidate.model,
+                        history = effectiveHistory,
+                        systemPrompt = callSystemPrompt,
+                        streamEnabled = true,
+                        fastFail = hasRemaining
+                    ).collect { ev ->
+                        when (ev) {
+                            is StreamEvent.Reasoning -> {
+                                firstTokenReceived = true
+                            }
+                            is StreamEvent.Delta -> {
+                                firstTokenReceived = true
+                                contentSb.append(ev.text)
+                            }
+                            is StreamEvent.Error -> {
+                                errMsg = ev.message
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+                val watchdogJob = launch {
+                    delay(timeoutMs)
+                    if (!firstTokenReceived && collectJob.isActive) {
+                        timedOut = true
+                        collectJob.cancel()
+                    }
+                }
+                collectJob.join()
+                watchdogJob.cancel()
+            }
+
+            val (_, cleanReply) = splitThinkTags(contentSb.toString())
+            val finalCandidateReply = cleanReply.trim()
+            if (timedOut && finalCandidateReply.isBlank()) {
+                errMsg = "模型响应超时（${timeoutMs / 1000}s 无首字）"
+            } else if (errMsg == null && finalCandidateReply.isBlank()) {
+                errMsg = "模型返回空内容"
+            }
+
+            val currentErr = errMsg
+            if (currentErr == null && finalCandidateReply.isNotBlank()) {
+                healthManager.recordSuccess(candidate.provider.id, candidate.model)
+                authFailedProviderIds.remove(candidate.provider.id)
+                if (needsVision) {
+                    lastWorkingVideoCallCandidate = candidate.provider.id to candidate.model
+                } else {
+                    lastWorkingVoiceCallCandidate = candidate.provider.id to candidate.model
+                }
+                if (isAutoScan) {
+                    repository.upsertMessage(userEntity)
+                }
+                val modelLabel = "${candidate.provider.name} · ${candidate.model}"
+                val usedTag = if (needsVision) "实时视频·${candidate.model}" else "实时通话·${candidate.model}"
+                repository.upsertMessage(
+                    MessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = convId,
+                        role = "assistant",
+                        content = finalCandidateReply,
+                        modelUsed = if (index > 0) "切换→$usedTag" else usedTag,
+                        isError = false,
+                        timestamp = System.currentTimeMillis()
+                    )
+                )
+                repository.touchConversation(convId, candidate.provider.id, candidate.model)
+                return finalCandidateReply to modelLabel
+            }
+
+            // Record failure & advance to next model automatically
+            val failReason = currentErr ?: "无响应"
+            lastError = failReason
+            healthManager.recordFailure(candidate.provider.id, candidate.model, failReason)
+            if (AutoModelRouter.isAuthError(failReason)) {
+                authFailedProviderIds.add(candidate.provider.id)
+                skippedAuthProviders.add(candidate.provider.id)
+            }
+            if (needsVision && lastWorkingVideoCallCandidate == (candidate.provider.id to candidate.model)) {
+                lastWorkingVideoCallCandidate = null
+            } else if (!needsVision && lastWorkingVoiceCallCandidate == (candidate.provider.id to candidate.model)) {
+                lastWorkingVoiceCallCandidate = null
+            }
+            val reasonTag = when {
+                timedOut -> "无响应超时"
+                AutoModelRouter.isAuthError(failReason) -> "鉴权失败"
+                else -> "暂不可用"
+            }
+            failedSteps.add("${candidate.model}$reasonTag")
         }
 
-        val (_, cleanReply) = splitThinkTags(contentSb.toString())
-        val finalReply = cleanReply.trim().ifBlank {
-            errMsg ?: "刚才没有收到模型回应，请再试一次。"
+        val summaryReply = if (failedSteps.size > 1) {
+            "抱歉，已自动轮换 ${failedSteps.size} 个模型均未收到有效回复（${lastError.take(50)}），请稍后重试。"
+        } else {
+            "抱歉，当前模型无响应（${lastError.take(60)}），请稍后重试。"
         }
-
-        if (!isAutoScan || errMsg == null) {
-            if (isAutoScan) {
-                repository.upsertMessage(userEntity)
-            }
+        if (!isAutoScan) {
             repository.upsertMessage(
                 MessageEntity(
                     id = UUID.randomUUID().toString(),
                     conversationId = convId,
                     role = "assistant",
-                    content = finalReply,
-                    modelUsed = if (imageFile != null) "实时视频·$model" else "实时通话·$model",
-                    isError = errMsg != null && cleanReply.isBlank(),
+                    content = summaryReply,
+                    modelUsed = if (needsVision) "实时视频·${first.model}" else "实时通话·${first.model}",
+                    isError = true,
                     timestamp = System.currentTimeMillis()
                 )
             )
-            repository.touchConversation(convId, provider.id, model)
         }
-
-        return finalReply to "${provider.name} · $model"
+        return summaryReply to "${first.provider.name} · ${first.model}"
     }
 
     // Workspace & Storage Management

@@ -15,7 +15,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -23,6 +26,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.AppScreen
 import com.example.ui.OmniChatViewModel
+import com.example.ui.components.YuyiSplashOverlay
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.LiveCallOverlay
 import com.example.ui.screens.ProvidersScreen
@@ -49,6 +53,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
     val sttRuntimeStatus by viewModel.sttRuntimeStatus.collectAsStateWithLifecycle()
     val liveCallState by viewModel.liveCallState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    var showYuyiSplash by rememberSaveable { mutableStateOf(true) }
 
     LaunchedEffect(state.toastMessage) {
         state.toastMessage?.let { msg ->
@@ -206,6 +211,12 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                     .imePadding()
                     .padding(bottom = 84.dp, start = 16.dp, end = 16.dp)
             )
+
+            if (showYuyiSplash) {
+                YuyiSplashOverlay(
+                    onFinished = { showYuyiSplash = false }
+                )
+            }
         }
     }
 }

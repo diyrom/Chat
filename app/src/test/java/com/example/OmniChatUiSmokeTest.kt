@@ -19,7 +19,8 @@ class OmniChatUiSmokeTest {
     val composeRule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun mainScreenRendersAndOpensProviders() {
+    fun mainScreenRendersSplashThenOpensProviders() {
+        composeRule.mainClock.advanceTimeBy(1200)
         composeRule.waitForIdle()
         composeRule.onNodeWithText("OmniChat 多协议工作台").assertIsDisplayed()
         composeRule.onNodeWithTag("top_providers_button").assertIsDisplayed().performClick()

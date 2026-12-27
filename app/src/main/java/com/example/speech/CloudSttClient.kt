@@ -30,9 +30,9 @@ sealed class CloudSttOutcome {
 
 object CloudSttClient {
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -59,9 +59,16 @@ object CloudSttClient {
         val coolingCount = candidates.size - activeList.size
 
         if (activeList.isEmpty()) {
+            val anyUnavailable = candidates.any {
+                quotaTracker.getSlotStatus(it.providerId)?.state == SttProxyHealthState.UNAVAILABLE
+            }
             return@withContext CloudSttOutcome.AllFailed(
-                allQuotaExhausted = true,
-                diagnostic = "所有 ${candidates.size} 个 Gemini 代理免费额度均处于冷却耗尽状态"
+                allQuotaExhausted = !anyUnavailable,
+                diagnostic = if (anyUnavailable) {
+                    "已跳过此前验证不可用的 ${candidates.size} 个云端代理节点"
+                } else {
+                    "所有 ${candidates.size} 个 Gemini 代理免费额度均处于冷却耗尽状态"
+                }
             )
         }
 
@@ -73,7 +80,7 @@ object CloudSttClient {
                     val notice = if (failoverFromName != null) {
                         "「$failoverFromName」额度或接口受限，已自动切换到「${candidate.providerName}」"
                     } else if (coolingCount > 0 && index == 0) {
-                        "已自动跳过额度耗尽节点，当前使用「${candidate.providerName}」"
+                        "已自动跳过不可用节点，当前使用「${candidate.providerName}」"
                     } else null
                     return@withContext CloudSttOutcome.Success(
                         text = attempt.text,
@@ -94,12 +101,17 @@ object CloudSttClient {
                 }
                 is CandidateAttempt.Failed -> {
                     failoverFromName = failoverFromName ?: candidate.providerName
-                    diagnostics.add("${candidate.providerName}(${attempt.reason})")
+                    quotaTracker.markUnavailable(
+                        providerId = candidate.providerId,
+                        providerName = candidate.providerName,
+                        reason = attempt.reason
+                    )
+                    diagnostics.add("${candidate.providerName}(不可用已跳过: ${attempt.reason})")
                 }
             }
         }
 
-        val allQuota = (quotaFailCount + coolingCount) >= candidates.size || quotaFailCount == activeList.size
+        val allQuota = quotaFailCount == activeList.size && activeList.isNotEmpty() && coolingCount == 0
         CloudSttOutcome.AllFailed(
             allQuotaExhausted = allQuota,
             diagnostic = diagnostics.joinToString("；")

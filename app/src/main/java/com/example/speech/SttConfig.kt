@@ -133,7 +133,8 @@ data class SttProxySlotStatus(
 
 class SttQuotaTracker(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
-    private val defaultCooldownMs: Long = 30L * 60L * 1000L
+    private val defaultCooldownMs: Long = 30L * 60L * 1000L,
+    private val defaultUnavailableCooldownMs: Long = DEFAULT_UNAVAILABLE_COOLDOWN_MS
 ) {
     private val slots = ConcurrentHashMap<String, SttProxySlotStatus>()
 
@@ -152,6 +153,21 @@ class SttQuotaTracker(
         )
     }
 
+    fun markUnavailable(
+        providerId: String,
+        providerName: String,
+        reason: String,
+        cooldownMs: Long = defaultUnavailableCooldownMs
+    ) {
+        slots[providerId] = SttProxySlotStatus(
+            providerId = providerId,
+            providerName = providerName,
+            state = SttProxyHealthState.UNAVAILABLE,
+            reason = reason.take(120),
+            cooldownUntilMs = nowMs() + cooldownMs
+        )
+    }
+
     fun markReady(providerId: String, providerName: String) {
         slots[providerId] = SttProxySlotStatus(
             providerId = providerId,
@@ -162,7 +178,7 @@ class SttQuotaTracker(
 
     fun isCoolingDown(providerId: String): Boolean {
         val status = slots[providerId] ?: return false
-        if (status.state != SttProxyHealthState.QUOTA_EXHAUSTED) return false
+        if (status.state == SttProxyHealthState.READY) return false
         if (nowMs() >= status.cooldownUntilMs) {
             slots.remove(providerId)
             return false
@@ -177,7 +193,9 @@ class SttQuotaTracker(
 
     fun allActiveCooldowns(): List<SttProxySlotStatus> {
         val t = nowMs()
-        return slots.values.filter { it.state == SttProxyHealthState.QUOTA_EXHAUSTED && t < it.cooldownUntilMs }
+        return slots.values.filter {
+            it.state != SttProxyHealthState.READY && t < it.cooldownUntilMs
+        }
     }
 
     fun resetAll() {
@@ -189,6 +207,8 @@ class SttQuotaTracker(
     }
 
     companion object {
+        const val DEFAULT_UNAVAILABLE_COOLDOWN_MS = 6L * 60L * 60L * 1000L
+
         fun isQuotaOrRateLimitError(httpCode: Int, rawBody: String): Boolean {
             if (httpCode == 429 || httpCode == 402) return true
             val lower = rawBody.lowercase()

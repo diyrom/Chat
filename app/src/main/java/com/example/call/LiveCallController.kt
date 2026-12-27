@@ -81,7 +81,12 @@ class LiveCallController(
     private val sttModeProvider: () -> SttMode,
     private val preferredSttProviderIdProvider: () -> String?,
     private val languageModeProvider: () -> VoiceLanguageMode,
-    private val onSendTurnToAi: suspend (userPrompt: String, imageFile: File?, isAutoScan: Boolean) -> Pair<String, String>,
+    private val onSendTurnToAi: suspend (
+        userPrompt: String,
+        imageFile: File?,
+        isAutoScan: Boolean,
+        onStatusUpdate: (String) -> Unit
+    ) -> Pair<String, String>,
     private val onSpeakReply: (turnId: String, text: String) -> Unit,
     private val onStopSpeaking: () -> Unit,
     private val isTtsBusyProvider: () -> Boolean
@@ -505,7 +510,11 @@ class LiveCallController(
 
         turnJob = scope.launch {
             val (replyText, modelUsedLabel) = runCatching {
-                onSendTurnToAi(userPrompt, frameFile, isAutoScan)
+                onSendTurnToAi(userPrompt, frameFile, isAutoScan) { statusMsg ->
+                    if (_state.value.isActive && _state.value.phase == LiveCallPhase.THINKING) {
+                        _state.update { it.copy(statusDetail = statusMsg) }
+                    }
+                }
             }.getOrElse { e ->
                 "抱歉，刚才是网络波动：${e.message ?: "请求失败"}" to ""
             }

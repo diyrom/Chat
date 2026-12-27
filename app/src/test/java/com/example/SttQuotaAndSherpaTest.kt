@@ -122,4 +122,27 @@ class SttQuotaAndSherpaTest {
         assertTrue(res is SttTranscribeResult.Failure)
         assertTrue((res as SttTranscribeResult.Failure).suggestDownloadSherpa)
     }
+
+    @Test
+    fun unavailableProxyIsSkippedAndStickyLocalBypassesCloudBounce() {
+        var clock = 500_000L
+        val tracker = SttQuotaTracker(nowMs = { clock }, defaultUnavailableCooldownMs = 3_600_000L)
+        tracker.markUnavailable("deguo", "deguo", "HTTP 404")
+        assertTrue(tracker.isCoolingDown("deguo"))
+        assertEquals(1, tracker.allActiveCooldowns().size)
+
+        val ctx = RuntimeEnvironment.getApplication()
+        val sherpa = SherpaOnnxManager(ctx)
+        sherpa.deleteModel()
+        val coordinator = SttEngineCoordinator(ctx, sherpa)
+
+        assertFalse(coordinator.shouldBypassCloudToSystem(SttMode.AUTO_CASCADE))
+        coordinator.pinLocalSystemFallback("云端代理不可用，已锁定本机语音")
+        assertTrue(coordinator.shouldBypassCloudToSystem(SttMode.AUTO_CASCADE))
+        assertTrue(coordinator.status.value.isPinnedLocal)
+
+        coordinator.resetQuotas()
+        assertFalse(coordinator.shouldBypassCloudToSystem(SttMode.AUTO_CASCADE))
+        assertFalse(coordinator.status.value.isPinnedLocal)
+    }
 }

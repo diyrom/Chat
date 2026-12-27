@@ -264,7 +264,12 @@ fun ChatScreen(
         if (result.resultCode == Activity.RESULT_OK) {
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val best = matches?.firstOrNull().orEmpty()
-            if (best.isNotBlank()) appendRecognizedText(best)
+            if (best.isNotBlank()) {
+                if (state.preferences.sttMode == SttMode.AUTO_CASCADE) {
+                    sttCoordinator.pinLocalSystemFallback("已自动锁定本机可用系统语音，后续直连不再跳转云端")
+                }
+                appendRecognizedText(best)
+            }
         }
     }
 
@@ -293,7 +298,10 @@ fun ChatScreen(
     var pendingMicAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     fun startVoiceRecognition() {
-        if (state.preferences.sttMode != SttMode.SYSTEM_NATIVE || voiceController.isSystemSpeechAvailable()) {
+        val useSystemIntentFallback =
+            (state.preferences.sttMode == SttMode.SYSTEM_NATIVE || sttCoordinator.shouldBypassCloudToSystem(state.preferences.sttMode)) &&
+                !voiceController.isSystemSpeechAvailable()
+        if (!useSystemIntentFallback) {
             voiceController.start(state.preferences.sttLanguageMode)
         } else {
             runCatching {

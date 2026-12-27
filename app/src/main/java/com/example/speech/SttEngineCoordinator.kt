@@ -11,7 +11,10 @@ data class SttRuntimeStatus(
     val activeEngineLabel: String = "",
     val lastResultSource: String = "",
     val lastDiagnostic: String = "",
-    val coolingProvidersCount: Int = 0
+    val coolingProvidersCount: Int = 0,
+    val isPinnedLocal: Boolean = false,
+    val pinnedReason: String = "",
+    val pinnedEngineType: String = "" // "sherpa" | "system" | ""
 )
 
 sealed class SttTranscribeResult {
@@ -37,18 +40,61 @@ class SttEngineCoordinator(
     private val _status = MutableStateFlow(SttRuntimeStatus())
     val status: StateFlow<SttRuntimeStatus> = _status.asStateFlow()
 
+    @Volatile
+    private var pinnedEngineType: String? = null // "sherpa" | "system"
+
     fun refreshQuotaSummary() {
         _status.update {
             it.copy(coolingProvidersCount = quotaTracker.allActiveCooldowns().size)
         }
     }
 
+    fun shouldBypassCloudToSystem(mode: SttMode): Boolean {
+        return mode == SttMode.AUTO_CASCADE &&
+            pinnedEngineType == "system" &&
+            !sherpaManager.isModelReady()
+    }
+
+    fun pinLocalSystemFallback(reason: String) {
+        pinnedEngineType = "system"
+        _status.update {
+            it.copy(
+                lastResultSource = "本机系统语音（已锁定直连）",
+                isPinnedLocal = true,
+                pinnedReason = reason,
+                pinnedEngineType = "system",
+                coolingProvidersCount = quotaTracker.allActiveCooldowns().size
+            )
+        }
+    }
+
+    fun clearPinnedLocal() {
+        pinnedEngineType = null
+        _status.update {
+            it.copy(
+                isPinnedLocal = false,
+                pinnedReason = "",
+                pinnedEngineType = ""
+            )
+        }
+    }
+
+    fun onProviderUpdated(providerId: String) {
+        quotaTracker.resetProvider(providerId)
+        clearPinnedLocal()
+        refreshQuotaSummary()
+    }
+
     fun resetQuotas() {
         quotaTracker.resetAll()
+        pinnedEngineType = null
         _status.update {
             it.copy(
                 coolingProvidersCount = 0,
-                lastDiagnostic = ""
+                lastDiagnostic = "",
+                isPinnedLocal = false,
+                pinnedReason = "",
+                pinnedEngineType = ""
             )
         }
     }
@@ -86,9 +132,12 @@ class SttEngineCoordinator(
                 if (candidates.isEmpty()) {
                     return SttTranscribeResult.Failure("接口管理中暂无可用的 Gemini 代理节点")
                 }
-                onStatus?.invoke("正在连接 Gemini 代理「${candidates.first().providerName}」识别...")
+                val activeCandidate = candidates.firstOrNull { !quotaTracker.isCoolingDown(it.providerId) }
+                    ?: candidates.first()
+                onStatus?.invoke("正在连接 Gemini 代理「${activeCandidate.providerName}」识别...")
                 when (val cloud = CloudSttClient.transcribeAcrossCandidates(wavBytes, candidates, languageMode, quotaTracker)) {
                     is CloudSttOutcome.Success -> {
+                        clearPinnedLocal()
                         recordSuccess("Gemini 代理 · ${cloud.candidate.providerName}", "")
                         SttTranscribeResult.Success(
                             text = cloud.text,
@@ -100,11 +149,12 @@ class SttEngineCoordinator(
                         recordFailure(cloud.diagnostic)
                         SttTranscribeResult.Failure(
                             message = if (cloud.allQuotaExhausted) {
-                                "所有 Gemini 代理免费额度均已用完，可手动切至「本地 Sherpa-ONNX」或「智能接力」"
+                                "所有 Gemini 代理免费额度均已用完，可手动切至「本地 Sherpa-ONNX」或「本机系统语音」"
                             } else {
-                                "Gemini 代理语音识别失败：${cloud.diagnostic}"
+                                "Gemini 代理语音识别不可用：${cloud.diagnostic}"
                             },
-                            suggestDownloadSherpa = !sherpaManager.isModelReady()
+                            suggestDownloadSherpa = !sherpaManager.isModelReady(),
+                            suggestSystemFallback = true
                         )
                     }
                 }
@@ -112,10 +162,21 @@ class SttEngineCoordinator(
 
             SttMode.AUTO_CASCADE,
             SttMode.SYSTEM_NATIVE -> {
-                if (candidates.isNotEmpty()) {
-                    onStatus?.invoke("正在通过 Gemini 代理「${candidates.first().providerName}」识别...")
+                val activeCloudCandidates = candidates.filterNot { quotaTracker.isCoolingDown(it.providerId) }
+                val sherpaReady = sherpaManager.isModelReady()
+
+                // Fast path: if local Sherpa-ONNX is already pinned OR no healthy cloud candidate remains,
+                // stay directly on local without probing failing cloud proxies again.
+                if (sherpaReady && (pinnedEngineType == "sherpa" || activeCloudCandidates.isEmpty())) {
+                    onStatus?.invoke("正在使用本地开源 Sherpa-ONNX 极速识别...")
+                    return transcribeWithSherpa(floatSamples, languageMode, fallbackNotice = null)
+                }
+
+                if (activeCloudCandidates.isNotEmpty()) {
+                    onStatus?.invoke("正在通过 Gemini 代理「${activeCloudCandidates.first().providerName}」识别...")
                     when (val cloud = CloudSttClient.transcribeAcrossCandidates(wavBytes, candidates, languageMode, quotaTracker)) {
                         is CloudSttOutcome.Success -> {
+                            clearPinnedLocal()
                             recordSuccess("Gemini 代理 · ${cloud.candidate.providerName}", "")
                             return SttTranscribeResult.Success(
                                 text = cloud.text,
@@ -125,20 +186,31 @@ class SttEngineCoordinator(
                         }
                         is CloudSttOutcome.AllFailed -> {
                             recordFailure(cloud.diagnostic)
-                            val switchNotice = if (cloud.allQuotaExhausted) {
-                                "所有 Gemini 代理免费额度已用完，已自动切换至本地开源 Sherpa-ONNX"
+                            val pinReason = if (cloud.allQuotaExhausted) {
+                                "Gemini 代理免费额度耗尽，已锁定本地识别（不再重复等待云端）"
                             } else {
-                                "云端代理暂不可用，已自动切换至本地开源 Sherpa-ONNX"
+                                "远程代理暂不支持语音转写，已锁定本地识别（不再来回跳切）"
                             }
-                            if (sherpaManager.isModelReady()) {
-                                onStatus?.invoke("云端代理已切换为本地开源 Sherpa-ONNX...")
-                                return transcribeWithSherpa(floatSamples, languageMode, fallbackNotice = switchNotice)
+                            if (sherpaReady) {
+                                onStatus?.invoke("云端不可用，已切到本地开源 Sherpa-ONNX...")
+                                val localRes = transcribeWithSherpa(floatSamples, languageMode, fallbackNotice = pinReason)
+                                if (localRes is SttTranscribeResult.Success) {
+                                    pinnedEngineType = "sherpa"
+                                    _status.update {
+                                        it.copy(
+                                            isPinnedLocal = true,
+                                            pinnedReason = pinReason,
+                                            pinnedEngineType = "sherpa"
+                                        )
+                                    }
+                                }
+                                return localRes
                             }
                             return SttTranscribeResult.Failure(
                                 message = if (cloud.allQuotaExhausted) {
-                                    "Gemini 代理免费额度已用完，且本地 Sherpa-ONNX 离线包尚未下载（可点下方下载离线包或使用系统语音）"
+                                    "Gemini 代理额度已用完，将使用本机语音或下载 Sherpa-ONNX 离线包"
                                 } else {
-                                    "Gemini 代理不可用（${cloud.diagnostic}），且本地 Sherpa-ONNX 离线包尚未下载"
+                                    "远程代理不支持语音转写（${cloud.diagnostic.take(60)}），将切至本机可用语音"
                                 },
                                 suggestDownloadSherpa = true,
                                 suggestSystemFallback = true
@@ -146,12 +218,16 @@ class SttEngineCoordinator(
                         }
                     }
                 } else {
-                    if (sherpaManager.isModelReady()) {
+                    if (sherpaReady) {
                         onStatus?.invoke("正在使用本地开源 Sherpa-ONNX 离线识别...")
                         transcribeWithSherpa(floatSamples, languageMode, fallbackNotice = null)
                     } else {
                         SttTranscribeResult.Failure(
-                            message = "暂未配置 Gemini 代理，且本地 Sherpa-ONNX 离线包尚未下载",
+                            message = if (candidates.isEmpty()) {
+                                "暂未配置 Gemini 代理，且本地 Sherpa-ONNX 离线包尚未下载"
+                            } else {
+                                "已跳过不可用的云端代理，可使用本机系统语音或下载 Sherpa-ONNX"
+                            },
                             suggestDownloadSherpa = true,
                             suggestSystemFallback = true
                         )

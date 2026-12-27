@@ -97,7 +97,7 @@ class VoiceInputController(
 
     fun start(mode: VoiceLanguageMode = _state.value.languageMode) {
         val sttMode = sttModeProvider()
-        if (sttMode == SttMode.SYSTEM_NATIVE) {
+        if (sttMode == SttMode.SYSTEM_NATIVE || sttCoordinator.shouldBypassCloudToSystem(sttMode)) {
             startSystemRecognizer(mode)
             return
         }
@@ -219,7 +219,8 @@ class VoiceInputController(
     }
 
     fun stop() {
-        if (sttModeProvider() == SttMode.SYSTEM_NATIVE) {
+        val sttMode = sttModeProvider()
+        if (sttMode == SttMode.SYSTEM_NATIVE || sttCoordinator.shouldBypassCloudToSystem(sttMode)) {
             runCatching { systemRecognizer?.stopListening() }
             _state.update { it.copy(isListening = false, rmsDb = 0f) }
             return
@@ -291,14 +292,24 @@ class VoiceInputController(
                     onFinalResult(result.text)
                 }
                 is SttTranscribeResult.Failure -> {
-                    _state.update {
-                        it.copy(
-                            isProcessing = false,
-                            statusHint = "",
-                            errorMessage = result.message,
-                            suggestDownloadSherpa = result.suggestDownloadSherpa,
-                            needsSystemFallback = result.suggestSystemFallback
-                        )
+                    if (mode == SttMode.AUTO_CASCADE &&
+                        result.suggestSystemFallback &&
+                        !sttCoordinator.sherpaManager.isModelReady() &&
+                        isSystemSpeechAvailable()
+                    ) {
+                        sttCoordinator.pinLocalSystemFallback("云端代理不可用，已自动锁定本机系统语音（不再重复试错云端）")
+                        onNotice("云端代理不可用，已固定切换为本机系统语音，请再说一句")
+                        startSystemRecognizer(lang)
+                    } else {
+                        _state.update {
+                            it.copy(
+                                isProcessing = false,
+                                statusHint = "",
+                                errorMessage = result.message,
+                                suggestDownloadSherpa = result.suggestDownloadSherpa,
+                                needsSystemFallback = result.suggestSystemFallback
+                            )
+                        }
                     }
                 }
             }
@@ -422,6 +433,9 @@ class VoiceInputController(
                 )
             }
             if (best.isNotEmpty()) {
+                if (sttModeProvider() == SttMode.AUTO_CASCADE) {
+                    sttCoordinator.pinLocalSystemFallback("已自动锁定本机可用系统语音，后续直连不再跳转云端")
+                }
                 onFinalResult(best)
             }
         }

@@ -54,7 +54,7 @@ class SherpaOnnxManager(context: Context) {
     private var downloadJob: Job? = null
 
     init {
-        refreshLocalStatus()
+        scope.launch { refreshLocalStatus() }
     }
 
     fun isModelReady(): Boolean {
