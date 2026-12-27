@@ -145,4 +145,29 @@ class SttQuotaAndSherpaTest {
         assertFalse(coordinator.shouldBypassCloudToSystem(SttMode.AUTO_CASCADE))
         assertFalse(coordinator.status.value.isPinnedLocal)
     }
+
+    @Test
+    fun pickSttModels_prefersNewestFlashAndFiltersNonSttModels() {
+        val provider = ProviderConfig(
+            id = "deguo",
+            name = "deguo",
+            protocol = ApiProtocol.OPENAI_COMPATIBLE,
+            baseUrl = "https://proxy.example.test/r/tok",
+            defaultModel = "gemini-2.0-flash",
+            availableModels = listOf(
+                "gemini-2.0-flash",
+                "gemini-2.5-flash-preview-tts",
+                "gemini-embedding-001",
+                "veo-3.0-generate-preview",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-pro"
+            ),
+            isActive = true
+        )
+        val models = GeminiSttResolver.pickSttModels(provider)
+        assertEquals("gemini-3.8-flash", models.first())
+        assertTrue(models.none { it.contains("tts") || it.contains("embedding") || it.contains("veo") })
+        assertTrue(models.indexOf("gemini-3.8-flash") < models.indexOf("gemini-2.0-flash"))
+    }
 }

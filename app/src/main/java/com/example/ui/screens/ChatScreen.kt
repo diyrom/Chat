@@ -152,6 +152,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.call.LiveCallMode
 import com.example.routing.ModelHealthRecord
 import com.example.speech.SttEngineCoordinator
@@ -246,6 +247,7 @@ fun ChatScreen(
         )
     }
     var voiceState by remember { mutableStateOf(VoiceInputState()) }
+    val sttRuntimeStatus by sttCoordinator.status.collectAsStateWithLifecycle()
     LaunchedEffect(voiceController) {
         voiceController.state.collect { voiceState = it }
     }
@@ -711,13 +713,22 @@ fun ChatScreen(
                     VoiceListeningBar(
                         voiceState = voiceState,
                         sttMode = state.preferences.sttMode,
+                        isPinnedLocal = sttRuntimeStatus.isPinnedLocal,
                         onSttModeChange = { mode ->
+                            if (mode == SttMode.GEMINI_PROXY_ONLY) {
+                                sttCoordinator.resetQuotas()
+                            }
                             onSttModeChange(mode)
                             voiceController.clearError()
                         },
                         onLanguageChange = { mode ->
                             onSttLanguageChange(mode)
                             voiceController.setLanguageMode(mode)
+                        },
+                        onRetestCloud = {
+                            sttCoordinator.resetQuotas()
+                            voiceController.clearError()
+                            onShowToast("已清除云端节点冷却，下次说话将重新测试 Gemini 代理")
                         },
                         onOpenSherpaSettings = {
                             voiceController.clearError()
@@ -1577,8 +1588,10 @@ private fun StreamingPulseDots() {
 private fun VoiceListeningBar(
     voiceState: VoiceInputState,
     sttMode: SttMode,
+    isPinnedLocal: Boolean,
     onSttModeChange: (SttMode) -> Unit,
     onLanguageChange: (VoiceLanguageMode) -> Unit,
+    onRetestCloud: () -> Unit,
     onOpenSherpaSettings: () -> Unit,
     onOpenSystemFallback: () -> Unit,
     onStopOrDismiss: () -> Unit
@@ -1634,7 +1647,7 @@ private fun VoiceListeningBar(
                     } else {
                         MaterialTheme.colorScheme.onErrorContainer
                     },
-                    maxLines = 2,
+                    maxLines = if (voiceState.errorMessage != null) 6 else 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
@@ -1672,6 +1685,13 @@ private fun VoiceListeningBar(
                         selected = sttMode == mode,
                         onClick = { onSttModeChange(mode) },
                         label = { Text(mode.shortLabel, fontSize = 11.sp) }
+                    )
+                }
+                if (isPinnedLocal || voiceState.errorMessage != null) {
+                    FilterChip(
+                        selected = false,
+                        onClick = onRetestCloud,
+                        label = { Text("重测云端", fontSize = 11.sp) }
                     )
                 }
             }

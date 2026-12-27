@@ -151,8 +151,8 @@ object CloudSttClient {
                 is MethodResult.QuotaHit -> {
                     quotaMessage = res.reason
                     stepErrors.add(res.reason)
-                    // Quota on a Gemini backend applies across endpoints on that proxy; advance to next proxy immediately
-                    return CandidateAttempt.QuotaExhausted(quotaMessage)
+                    // Continue trying remaining protocols/models on this proxy because different Gemini Flash models
+                    // (e.g. 2.5-flash vs 2.5-flash-lite vs 2.0-flash) may still have separate free quota
                 }
                 is MethodResult.Failed -> stepErrors.add(res.reason)
             }
@@ -220,7 +220,7 @@ object CloudSttClient {
                 } else if (SttQuotaTracker.isQuotaOrRateLimitError(resp.code, raw)) {
                     MethodResult.QuotaHit("HTTP ${resp.code}(${TtsAudioUtils.extractErrorMessage(raw, 80)})")
                 } else {
-                    MethodResult.Failed("Speech HTTP ${resp.code}")
+                    MethodResult.Failed("Speech HTTP ${resp.code}${TtsAudioUtils.extractErrorMessage(raw, 70)}")
                 }
             }
         }.getOrElse { e ->
@@ -251,57 +251,80 @@ object CloudSttClient {
         }
 
         val root = TtsAudioUtils.extractProxyRoot(candidate.baseUrl)
-        val cleanModel = candidate.sttModel.trim().removePrefix("models/").ifBlank { "gemini-2.5-flash" }
-        val urls = listOf(
-            "$root/v1beta/models/$cleanModel:generateContent",
-            "$root/gemini/v1beta/models/$cleanModel:generateContent"
-        )
-        val authModes = if (candidate.protocol == ApiProtocol.GEMINI_NATIVE) {
-            listOf("x-goog", "bearer")
-        } else {
-            listOf("none", "x-goog", "bearer")
+        val modelsToTry = (
+            listOf(candidate.sttModel) +
+                candidate.sttFallbackModels +
+                listOf("gemini-3.8-flash", "gemini-2.5-flash")
+            )
+            .map { it.trim().removePrefix("models/") }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(4)
+
+        val authModes = when {
+            candidate.apiKey.isBlank() -> listOf("none")
+            candidate.apiKey.startsWith("AIza", ignoreCase = true) -> listOf("x-goog", "none")
+            candidate.protocol == ApiProtocol.GEMINI_NATIVE -> listOf("x-goog", "none")
+            else -> listOf("none", "x-goog")
         }
 
+        var lastQuota: MethodResult.QuotaHit? = null
         var lastFail = "原生转写失败"
-        for (url in urls) {
-            for (auth in authModes) {
-                val reqBuilder = Request.Builder()
-                    .url(url)
-                    .header("Content-Type", "application/json")
-                    .post(payload.toString().toRequestBody(JSON_MEDIA))
-                when (auth) {
-                    "x-goog" -> if (candidate.apiKey.isNotBlank()) reqBuilder.header("x-goog-api-key", candidate.apiKey)
-                    "bearer" -> if (candidate.apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer ${candidate.apiKey}")
-                }
-                val result = runCatching {
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        val raw = resp.body?.string().orEmpty()
-                        if (resp.isSuccessful) {
-                            val text = SttAudioUtils.parseGeminiTranscript(raw)
-                            if (text.isNotBlank()) MethodResult.Success(text, "Gemini原生音频")
-                            else MethodResult.Failed("原生音频未返回文字")
-                        } else if (SttQuotaTracker.isQuotaOrRateLimitError(resp.code, raw)) {
-                            MethodResult.QuotaHit("HTTP ${resp.code}(${TtsAudioUtils.extractErrorMessage(raw, 80)})")
-                        } else {
-                            MethodResult.Failed("原生HTTP ${resp.code}(${TtsAudioUtils.extractErrorMessage(raw, 70)})")
-                        }
+        for (modelName in modelsToTry) {
+            val urls = listOf(
+                "$root/v1beta/models/$modelName:generateContent",
+                "$root/gemini/v1beta/models/$modelName:generateContent"
+            )
+            var tryNextModel = false
+            for (url in urls) {
+                for (auth in authModes) {
+                    val reqBuilder = Request.Builder()
+                        .url(url)
+                        .header("Content-Type", "application/json")
+                        .post(payload.toString().toRequestBody(JSON_MEDIA))
+                    if (auth == "x-goog" && candidate.apiKey.isNotBlank()) {
+                        reqBuilder.header("x-goog-api-key", candidate.apiKey)
                     }
-                }.getOrElse { e ->
-                    MethodResult.Failed("原生异常(${e.javaClass.simpleName})")
-                }
+                    val result = runCatching {
+                        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            if (resp.isSuccessful) {
+                                val text = SttAudioUtils.parseGeminiTranscript(raw)
+                                if (text.isNotBlank()) MethodResult.Success(text, "Gemini($modelName)")
+                                else MethodResult.Failed("原生音频未返回文字")
+                            } else if (SttQuotaTracker.isQuotaOrRateLimitError(resp.code, raw)) {
+                                MethodResult.QuotaHit("HTTP ${resp.code}(${TtsAudioUtils.extractErrorMessage(raw, 80)})")
+                            } else {
+                                MethodResult.Failed("原生HTTP ${resp.code}(${TtsAudioUtils.extractErrorMessage(raw, 70)})")
+                            }
+                        }
+                    }.getOrElse { e ->
+                        MethodResult.Failed("原生异常(${e.javaClass.simpleName})")
+                    }
 
-                when (result) {
-                    is MethodResult.Success, is MethodResult.QuotaHit -> return result
-                    is MethodResult.Failed -> {
-                        lastFail = result.reason
-                        if (!result.reason.contains("401") && !result.reason.contains("403") && !result.reason.contains("404")) {
-                            return result
+                    when (result) {
+                        is MethodResult.Success -> return result
+                        is MethodResult.QuotaHit -> {
+                            lastQuota = result
+                            tryNextModel = true
+                            break
+                        }
+                        is MethodResult.Failed -> {
+                            lastFail = result.reason
+                            if (result.reason.contains("400")) {
+                                tryNextModel = true
+                                break
+                            }
+                            if (!result.reason.contains("401") && !result.reason.contains("403") && !result.reason.contains("404")) {
+                                return result
+                            }
                         }
                     }
                 }
+                if (tryNextModel) break
             }
         }
-        return MethodResult.Failed(lastFail)
+        return lastQuota ?: MethodResult.Failed(lastFail)
     }
 
     private fun tryOpenAiAudioChatStt(

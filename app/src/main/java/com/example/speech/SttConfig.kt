@@ -114,7 +114,8 @@ data class GeminiSttCandidate(
     val protocol: ApiProtocol,
     val sttModel: String,
     val hostSummary: String,
-    val score: Int
+    val score: Int,
+    val sttFallbackModels: List<String> = emptyList()
 )
 
 enum class SttProxyHealthState {
@@ -231,24 +232,51 @@ class SttQuotaTracker(
 }
 
 object GeminiSttResolver {
-    private val FLASH_STTS = listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
+    private val VERSION_REGEX = Regex("""gemini-(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+    private val EXCLUDED_KEYWORDS = listOf(
+        "tts", "image", "veo", "imagen", "embedding", "embed", "aqa",
+        "lyria", "robotics", "computer-use", "deep-research", "nano-banana",
+        "live", "native-audio", "transcribe"
+    )
+    private val DEFAULT_FALLBACK_MODELS = listOf(
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-2.5-flash"
+    )
 
-    fun pickSttModel(p: ProviderConfig): String {
-        val candidates = (listOf(p.defaultModel) + p.availableModels).filter { it.isNotBlank() }
-        for (preferred in FLASH_STTS) {
-            candidates.firstOrNull {
-                it.equals(preferred, ignoreCase = true) || it.contains(preferred, ignoreCase = true)
-            }?.let { return it }
-        }
-        candidates.firstOrNull {
-            it.contains("gemini", ignoreCase = true) &&
-                !it.contains("tts", ignoreCase = true) &&
-                !it.contains("image", ignoreCase = true) &&
-                !it.contains("veo", ignoreCase = true) &&
-                !it.contains("embedding", ignoreCase = true)
-        }?.let { return it }
-        return "gemini-2.5-flash"
+    private fun isEligibleSttModel(modelId: String): Boolean {
+        val m = modelId.trim().removePrefix("models/").lowercase()
+        if (!m.contains("gemini")) return false
+        return EXCLUDED_KEYWORDS.none { m.contains(it) }
     }
+
+    private fun scoreSttModel(modelId: String): Int {
+        val m = modelId.trim().removePrefix("models/").lowercase()
+        val version = VERSION_REGEX.find(m)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 1.0
+        var score = (version * 100).toInt()
+        if (m.contains("flash")) score += 80
+        if (m.contains("flash-lite") || m.contains("lite")) score -= 5
+        if (m.contains("pro")) score += 20
+        if (m.contains("preview") || m.contains("exp")) score -= 12
+        if (m.contains("latest")) score += 15
+        if (m.contains("-2.0-") || m.startsWith("gemini-2.0")) score -= 250
+        if (m.contains("-1.5-") || m.startsWith("gemini-1.5")) score -= 300
+        return score
+    }
+
+    fun pickSttModels(p: ProviderConfig): List<String> {
+        val discovered = (listOf(p.defaultModel) + p.availableModels)
+            .map { it.trim().removePrefix("models/") }
+            .filter { it.isNotBlank() && isEligibleSttModel(it) }
+            .distinct()
+            .sortedByDescending { scoreSttModel(it) }
+
+        return (discovered + DEFAULT_FALLBACK_MODELS)
+            .distinct()
+            .take(5)
+    }
+
+    fun pickSttModel(p: ProviderConfig): String = pickSttModels(p).first()
 
     fun rankCandidates(
         providers: List<ProviderConfig>,
@@ -265,15 +293,17 @@ object GeminiSttResolver {
             val cooling = quotaTracker?.isCoolingDown(p.id) == true
             val boost = if (!preferredProviderId.isNullOrBlank() && p.id == preferredProviderId) 120 else 0
             val penalty = if (cooling) -1000 else 0
+            val models = pickSttModels(p)
             GeminiSttCandidate(
                 providerId = p.id,
                 providerName = p.name,
                 baseUrl = p.baseUrl.trim(),
                 apiKey = p.apiKey.trim(),
                 protocol = p.protocol,
-                sttModel = pickSttModel(p),
+                sttModel = models.first(),
                 hostSummary = c.hostSummary,
-                score = c.score + boost + penalty
+                score = c.score + boost + penalty,
+                sttFallbackModels = models.drop(1)
             )
         }
         return mapped.sortedByDescending { it.score }
@@ -407,7 +437,7 @@ object SttAudioUtils {
 
     fun buildGeminiGenerateUrl(baseUrl: String, model: String): String {
         val root = TtsAudioUtils.extractProxyRoot(baseUrl)
-        val cleanModel = model.trim().removePrefix("models/").ifBlank { "gemini-2.5-flash" }
+        val cleanModel = model.trim().removePrefix("models/").ifBlank { "gemini-3.8-flash" }
         return "$root/v1beta/models/$cleanModel:generateContent"
     }
 }
