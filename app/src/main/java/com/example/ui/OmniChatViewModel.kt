@@ -837,7 +837,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             }
 
             val failedModelId = AutoModelRouter.extractModelId(message.modelUsed)
-            val failedIsAuth = AutoModelRouter.isAuthError(message.content)
+            val failedIsProviderWide = AutoModelRouter.isProviderWideError(message.content)
             val shouldAdvanceModel = message.isError || state.preferences.autoRouteEnabled
             val convFailedKeys = failedKeysByConversation.getOrPut(convId) { mutableSetOf() }
 
@@ -851,13 +851,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 if (matchingProviders.isNotEmpty()) {
                     matchingProviders.forEach { p ->
                         convFailedKeys.add(ModelHealthManager.makeKey(p.id, failedModelId))
-                        if (failedIsAuth) {
+                        if (failedIsProviderWide) {
                             authFailedProviderIds.add(p.id)
                         }
                     }
                 } else if (state.activeProvider != null) {
                     convFailedKeys.add(ModelHealthManager.makeKey(state.activeProvider.id, failedModelId))
-                    if (failedIsAuth) {
+                    if (failedIsProviderWide) {
                         authFailedProviderIds.add(state.activeProvider.id)
                     }
                 }
@@ -1164,7 +1164,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         if (lastSuccessfulByConversation[conversationId] == (candidate.provider.id to candidate.model)) {
                             lastSuccessfulByConversation.remove(conversationId)
                         }
-                        if (AutoModelRouter.isAuthError(currentError)) {
+                        if (AutoModelRouter.isProviderWideError(currentError)) {
                             authFailedProviderIds.add(candidate.provider.id)
                             skippedAuthProviders.add(candidate.provider.id)
                         }
@@ -1180,6 +1180,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         val rec = healthManager.getRecord(candidate.provider.id, candidate.model)
                         val hint = when {
                             AutoModelRouter.isAuthError(currentError) -> "鉴权401·已跳过该接口"
+                            AutoModelRouter.isBillingError(currentError) -> "额度不足402·已跳过该接口"
                             timedOutBeforeFirstToken -> "超时已跳过"
                             rec?.status() == ModelHealthStatus.QUARANTINED ->
                                 "已入小黑屋${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
@@ -2058,7 +2059,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val failReason = currentErr ?: "无响应"
             lastError = failReason
             healthManager.recordFailure(candidate.provider.id, candidate.model, failReason)
-            if (AutoModelRouter.isAuthError(failReason)) {
+            if (AutoModelRouter.isProviderWideError(failReason)) {
                 authFailedProviderIds.add(candidate.provider.id)
                 skippedAuthProviders.add(candidate.provider.id)
             }
@@ -2070,6 +2071,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val reasonTag = when {
                 timedOut -> "无响应超时"
                 AutoModelRouter.isAuthError(failReason) -> "鉴权失败"
+                AutoModelRouter.isBillingError(failReason) -> "额度不足"
                 else -> "暂不可用"
             }
             failedSteps.add("${candidate.model}$reasonTag")

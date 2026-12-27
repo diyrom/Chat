@@ -271,10 +271,11 @@ class ModelHealthManager(
                 return false
             }
             return isNotFoundError(m) ||
+                m.contains("402") || m.contains("payment required") || m.contains("credit") ||
                 m.contains("403") || m.contains("forbidden") || m.contains("权限") || m.contains("受限") ||
                 m.contains("429") ||
                 m.contains("500") || m.contains("502") || m.contains("503") || m.contains("504") ||
-                m.contains("频繁") || m.contains("余额") || m.contains("配额") ||
+                m.contains("频繁") || m.contains("余额") || m.contains("额度") || m.contains("配额") ||
                 m.contains("quota") || m.contains("rate limit") ||
                 m.contains("overloaded") || m.contains("unavailable") ||
                 m.contains("timeout") || m.contains("超时")

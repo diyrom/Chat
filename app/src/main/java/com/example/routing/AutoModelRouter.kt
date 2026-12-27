@@ -523,6 +523,8 @@ object AutoModelRouter {
         }
     }
 
+    private val HTTP_402_REGEX = Regex("""\b402\b""")
+
     fun isAuthError(errorMessage: String): Boolean {
         val m = errorMessage.lowercase()
         return m.contains("401") ||
@@ -533,9 +535,25 @@ object AutoModelRouter {
             m.contains("authentication")
     }
 
+    fun isBillingError(errorMessage: String): Boolean {
+        val m = errorMessage.lowercase()
+        return HTTP_402_REGEX.containsMatchIn(m) ||
+            m.contains("payment required") ||
+            m.contains("insufficient_quota") ||
+            m.contains("insufficient credits") ||
+            m.contains("monthly included credits") ||
+            m.contains("余额不足") ||
+            m.contains("额度不足") ||
+            m.contains("免费额度")
+    }
+
+    fun isProviderWideError(errorMessage: String): Boolean =
+        isAuthError(errorMessage) || isBillingError(errorMessage)
+
     fun isFallbackableError(errorMessage: String): Boolean {
         val m = errorMessage.lowercase()
         return m.contains("401") ||
+            HTTP_402_REGEX.containsMatchIn(m) ||
             m.contains("403") ||
             m.contains("404") ||
             m.contains("400") ||
@@ -545,6 +563,9 @@ object AutoModelRouter {
             m.contains("502") ||
             m.contains("503") ||
             m.contains("504") ||
+            m.contains("payment required") ||
+            m.contains("insufficient_quota") ||
+            m.contains("credits") ||
             m.contains("未授权") ||
             m.contains("无效") ||
             m.contains("权限") ||
@@ -554,6 +575,7 @@ object AutoModelRouter {
             m.contains("不存在") ||
             m.contains("频繁") ||
             m.contains("余额") ||
+            m.contains("额度") ||
             m.contains("配额") ||
             m.contains("超时") ||
             m.contains("无法解析") ||

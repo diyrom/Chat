@@ -828,7 +828,7 @@ object AiApiClient {
                     }
                 }
                 val hfNote = if (UrlResolver.isHuggingFaceUrl(provider.baseUrl)) {
-                    "（请确保令牌已勾选 Inference Providers 权限）"
+                    "（令牌有效；如发消息报 402 表示账户无推理余额，万阳路由会自动切换其他接口）"
                 } else ""
                 val msg = if (models.isNotEmpty()) {
                     "连接成功！共发现 ${models.size} 个可用模型$hfNote"
@@ -959,6 +959,7 @@ object AiApiClient {
         val prefix = when (code) {
             400 -> "请求参数错误 (400)"
             401 -> "API Key 无效或未授权 (401)"
+            402 -> "账户余额或免费推理额度不足 (402)"
             403 -> "没有访问权限或区域受限 (403)"
             404 -> "接口地址或模型不存在 (404)"
             429 -> "请求过于频繁或余额不足 (429)"

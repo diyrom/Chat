@@ -185,8 +185,16 @@ class AutoModelRouterTest {
         assertTrue(AutoModelRouter.isFallbackableError("模型返回空内容"))
         assertTrue(AutoModelRouter.isFallbackableError("无法解析域名，请检查 API 地址与网络连接"))
         assertTrue(AutoModelRouter.isFallbackableError("SocketTimeoutException: timed out"))
+        assertTrue(AutoModelRouter.isFallbackableError("请求失败 (402)"))
+        assertTrue(AutoModelRouter.isFallbackableError("账户余额或免费推理额度不足 (402)"))
+        assertTrue(AutoModelRouter.isBillingError("账户余额或免费推理额度不足 (402)"))
+        assertTrue(AutoModelRouter.isBillingError("HTTP 402 Payment Required"))
+        assertFalse(AutoModelRouter.isBillingError("响应超时（4021ms）"))
+        assertTrue(AutoModelRouter.isProviderWideError("请求失败 (402)"))
+        assertTrue(AutoModelRouter.isProviderWideError("API Key 无效或未授权 (401)"))
         assertTrue(AutoModelRouter.isAuthError("API Key 无效或未授权 (401)"))
         assertFalse(AutoModelRouter.isAuthError("无权限访问此模型 (403)"))
+        assertFalse(AutoModelRouter.isProviderWideError("无权限访问此模型 (403)"))
     }
 
     @Test
