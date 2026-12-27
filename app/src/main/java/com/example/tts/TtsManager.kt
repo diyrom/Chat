@@ -29,6 +29,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 data class VoiceOption(
     val name: String,
@@ -70,6 +72,24 @@ class TtsManager(
     private var completedUtterances = 0
     private var pendingAndroidTask: (() -> Unit)? = null
     private var engineInitFailed = false
+
+    // Dedicated fast client for TTS so stalled cloud relays never block playback for 60s+
+    private val ttsHttpClient by lazy {
+        AiApiClient.httpClient.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(14, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Remembers winning channel per provider|baseUrl so subsequent reads skip dead endpoints
+    private val stickyChannelByKey = ConcurrentHashMap<String, String>()
+    // Short cooldown cache for failing/429/timed-out nodes keyed by providerId|baseUrl
+    private val cooldownByKey = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    private fun candidateCacheKey(candidate: GeminiTtsCandidate): String =
+        "${candidate.providerId}|${candidate.baseUrl.trim()}"
 
     init {
         initAndroidTts()
@@ -348,7 +368,29 @@ class TtsManager(
         pitch: Float,
         systemVoiceName: String
     ) {
-        val primaryName = candidates.first().providerName
+        val now = System.currentTimeMillis()
+        val activeCandidates = candidates.filter { c ->
+            val cd = cooldownByKey[candidateCacheKey(c)]
+            cd == null || now >= cd.first
+        }
+        if (activeCandidates.isEmpty()) {
+            val cachedReason = candidates.firstNotNullOfOrNull { cooldownByKey[candidateCacheKey(it)]?.second }
+                .orEmpty()
+                .ifBlank { "云端语音代理暂不可用或额度已用完（冷却中）" }
+            _state.update { it.copy(lastDiagnostic = cachedReason) }
+            fallbackToAndroidTts(
+                messageId = messageId,
+                rawText = rawText,
+                skipCodeBlocks = skipCodeBlocks,
+                speechRate = speechRate,
+                pitch = pitch,
+                systemVoiceName = systemVoiceName,
+                notice = "云端语音冷却中，已秒切本机自然语音朗读"
+            )
+            return
+        }
+
+        val primaryName = activeCandidates.first().providerName
         _state.update {
             it.copy(
                 isSynthesizing = true,
@@ -360,10 +402,16 @@ class TtsManager(
         }
         synthJob = scope.launch {
             val diagNotes = mutableListOf<String>()
+            // Hard total budget so cloud retries never make the user wait ~60s
+            val overallDeadlineMs = System.currentTimeMillis() + 16_000L
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     var matched: Pair<File, GeminiTtsCandidate>? = null
-                    for (candidate in candidates) {
+                    for (candidate in activeCandidates) {
+                        if (System.currentTimeMillis() >= overallDeadlineMs) {
+                            diagNotes.add("云端合成超时(已自动快速回退)")
+                            break
+                        }
                         val (file, diag) = try {
                             synthesizeViaCandidateCascade(
                                 messageId = messageId,
@@ -371,7 +419,8 @@ class TtsManager(
                                 candidate = candidate,
                                 voiceName = voiceName,
                                 toneStyle = toneStyle,
-                                speechRate = speechRate
+                                speechRate = speechRate,
+                                deadlineMs = overallDeadlineMs
                             )
                         } catch (ce: kotlinx.coroutines.CancellationException) {
                             throw ce
@@ -380,8 +429,17 @@ class TtsManager(
                         }
                         if (diag.isNotBlank()) diagNotes.add(diag)
                         if (file != null) {
+                            cooldownByKey.remove(candidateCacheKey(candidate))
                             matched = file to candidate
                             break
+                        } else if (diag.isNotBlank()) {
+                            val cooldownMs = when {
+                                diag.contains("HTTP 429") || diag.contains("quota", true) -> 10L * 60_000L
+                                diag.contains("Timeout", true) || diag.contains("InterruptedIO", true) || diag.contains("超时") -> 2L * 60_000L
+                                diag.contains("HTTP 404") || diag.contains("Invalid model", true) -> 5L * 60_000L
+                                else -> 60_000L
+                            }
+                            cooldownByKey[candidateCacheKey(candidate)] = (System.currentTimeMillis() + cooldownMs) to diag
                         }
                     }
                     matched ?: error(diagNotes.joinToString("；").ifBlank { "代理未返回音频数据" })
@@ -417,31 +475,48 @@ class TtsManager(
         candidate: GeminiTtsCandidate,
         voiceName: String,
         toneStyle: TtsToneStyle,
-        speechRate: Float
+        speechRate: Float,
+        deadlineMs: Long
     ): ChannelAttemptResult {
         val trace = mutableListOf<String>()
-
-        if (candidate.protocol == com.example.data.model.ApiProtocol.OPENAI_COMPATIBLE) {
-            val oaiChatRes = tryOpenAiAudioChat(messageId, naturalText, candidate, voiceName, toneStyle)
-            if (oaiChatRes.file != null) return oaiChatRes
-            if (oaiChatRes.diagnostic.isNotBlank()) trace.add(oaiChatRes.diagnostic)
-
-            val nativeRes = tryNativeGeminiTts(messageId, naturalText, candidate, voiceName, toneStyle)
-            if (nativeRes.file != null) return nativeRes
-            if (nativeRes.diagnostic.isNotBlank()) trace.add(nativeRes.diagnostic)
+        val cacheKey = candidateCacheKey(candidate)
+        val defaultOrder = if (candidate.protocol == com.example.data.model.ApiProtocol.OPENAI_COMPATIBLE) {
+            listOf("oai_chat", "native", "speech_bridge")
         } else {
-            val nativeRes = tryNativeGeminiTts(messageId, naturalText, candidate, voiceName, toneStyle)
-            if (nativeRes.file != null) return nativeRes
-            if (nativeRes.diagnostic.isNotBlank()) trace.add(nativeRes.diagnostic)
-
-            val oaiChatRes = tryOpenAiAudioChat(messageId, naturalText, candidate, voiceName, toneStyle)
-            if (oaiChatRes.file != null) return oaiChatRes
-            if (oaiChatRes.diagnostic.isNotBlank()) trace.add(oaiChatRes.diagnostic)
+            listOf("native", "oai_chat", "speech_bridge")
+        }
+        val sticky = stickyChannelByKey[cacheKey]
+        val channelOrder = if (sticky != null && sticky in defaultOrder) {
+            listOf(sticky) + defaultOrder.filterNot { it == sticky }
+        } else {
+            defaultOrder
         }
 
-        val speechRes = tryOpenAiSpeechBridge(messageId, naturalText, candidate, voiceName, speechRate)
-        if (speechRes.file != null) return speechRes
-        if (speechRes.diagnostic.isNotBlank()) trace.add(speechRes.diagnostic)
+        for (channel in channelOrder) {
+            if (System.currentTimeMillis() >= deadlineMs) {
+                trace.add("已达超时上限")
+                break
+            }
+            val res = when (channel) {
+                "oai_chat" -> tryOpenAiAudioChat(messageId, naturalText, candidate, voiceName, toneStyle, deadlineMs)
+                "native" -> tryNativeGeminiTts(messageId, naturalText, candidate, voiceName, toneStyle, deadlineMs)
+                else -> tryOpenAiSpeechBridge(messageId, naturalText, candidate, voiceName, speechRate, deadlineMs)
+            }
+            if (res.file != null) {
+                stickyChannelByKey[cacheKey] = channel
+                return res
+            }
+            if (res.diagnostic.isNotBlank()) trace.add(res.diagnostic)
+            // Fail fast on quota exhaustion or network timeout: other paths on the same host share the same quota/link
+            if (res.diagnostic.contains("HTTP 429") ||
+                res.diagnostic.contains("quota", true) ||
+                res.diagnostic.contains("Timeout", true) ||
+                res.diagnostic.contains("InterruptedIO", true) ||
+                res.diagnostic.contains("SocketTimeout", true)
+            ) {
+                break
+            }
+        }
 
         return ChannelAttemptResult(null, "「${candidate.providerName}」(${trace.joinToString(" | ")})")
     }
@@ -451,7 +526,8 @@ class TtsManager(
         naturalText: String,
         candidate: GeminiTtsCandidate,
         voiceName: String,
-        toneStyle: TtsToneStyle
+        @Suppress("UNUSED_PARAMETER") toneStyle: TtsToneStyle,
+        deadlineMs: Long
     ): ChannelAttemptResult {
         val ttsModels = buildList {
             candidate.availableModels
@@ -459,10 +535,11 @@ class TtsManager(
                 .sortedByDescending { it }
                 .forEach { add(it) }
             add(GeminiTtsVoices.DEFAULT_MODEL)
-        }.distinct().take(4)
+        }.distinct().take(2)
 
         val root = TtsAudioUtils.extractProxyRoot(candidate.baseUrl)
-        val promptText = "${toneStyle.geminiInstruction}\n\n${naturalText.take(2800)}"
+        // Send ONLY the clean speech text — Gemini TTS reads instructions verbatim if prepended!
+        val promptText = naturalText.take(2800)
         val resolvedVoice = voiceName.ifBlank { "Aoede" }
         var lastReason = ""
 
@@ -530,7 +607,7 @@ class TtsManager(
                     }
 
                     val attempt = runCatching {
-                        AiApiClient.fastFailClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        ttsHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                             val rawResp = resp.body?.string().orEmpty()
                             if (!resp.isSuccessful) {
                                 return@use ChannelAttemptResult(
@@ -562,12 +639,17 @@ class TtsManager(
                     if (attempt.first.file != null) return attempt.first
                     lastReason = attempt.first.diagnostic
                     lastCode = attempt.second
+                    if (lastCode == 429 || lastCode == -1 || System.currentTimeMillis() >= deadlineMs) {
+                        return ChannelAttemptResult(null, lastReason)
+                    }
                     if (lastCode != 401 && lastCode != 403) break
                 }
 
                 // Only try the /gemini/v1beta fallback mount if /v1beta returned 404
                 if (pathIdx == 0 && lastCode != 404) break
+                if (System.currentTimeMillis() >= deadlineMs) break
             }
+            if (System.currentTimeMillis() >= deadlineMs) break
         }
         return ChannelAttemptResult(null, lastReason.ifBlank { "原生接口不支持" })
     }
@@ -577,7 +659,8 @@ class TtsManager(
         naturalText: String,
         candidate: GeminiTtsCandidate,
         voiceName: String,
-        toneStyle: TtsToneStyle
+        @Suppress("UNUSED_PARAMETER") toneStyle: TtsToneStyle,
+        deadlineMs: Long
     ): ChannelAttemptResult {
         val chatModels = buildList {
             candidate.availableModels
@@ -585,10 +668,11 @@ class TtsManager(
                 .sortedByDescending { it }
                 .forEach { add(it) }
             add(GeminiTtsVoices.DEFAULT_MODEL)
-        }.distinct().take(4)
+        }.distinct().take(2)
 
         val endpoint = UrlResolver.openAiChatUrl(candidate.baseUrl)
-        val promptText = "${toneStyle.geminiInstruction}\n\n${naturalText.take(2800)}"
+        // Send ONLY the clean speech text — Gemini TTS reads instructions verbatim if prepended!
+        val promptText = naturalText.take(2800)
         // Google's OpenAI-compatible audio endpoint strictly requires lowercase voice IDs
         // and supports only "wav" format (not "pcm16").
         val geminiLowerVoice = voiceName.trim().lowercase().ifBlank { "aoede" }
@@ -600,6 +684,7 @@ class TtsManager(
         )
 
         for (model in chatModels) {
+            if (System.currentTimeMillis() >= deadlineMs) break
             var abortRestOfVariants = false
             for ((modalitiesList, voiceArg, formatArg) in payloadVariants) {
                 val body = JSONObject().apply {
@@ -630,7 +715,7 @@ class TtsManager(
                 }
 
                 val attempt = runCatching {
-                    AiApiClient.fastFailClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    ttsHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         val rawResp = resp.body?.string().orEmpty()
                         if (!resp.isSuccessful) {
                             return@use ChannelAttemptResult(
@@ -663,7 +748,13 @@ class TtsManager(
                 if (attempt.first.file != null) return attempt.first
                 lastReason = attempt.first.diagnostic
                 val code = attempt.second
-                if (code == 404 || code == 401 || code == 403 || lastReason.contains("Invalid model", true)) {
+                if (code == 429 || code == -1 || System.currentTimeMillis() >= deadlineMs) {
+                    return ChannelAttemptResult(null, lastReason)
+                }
+                if (code == 404 || code == 401 || code == 403 ||
+                    lastReason.contains("Invalid model", true) ||
+                    (code == 400 && !lastReason.contains("modalit", true))
+                ) {
                     abortRestOfVariants = true
                     break
                 }
@@ -678,7 +769,8 @@ class TtsManager(
         naturalText: String,
         candidate: GeminiTtsCandidate,
         voiceName: String,
-        speechRate: Float
+        speechRate: Float,
+        deadlineMs: Long
     ): ChannelAttemptResult {
         val endpoint = TtsAudioUtils.buildOpenAiSpeechEndpoint(candidate.baseUrl)
         val discoveredTtsModels = candidate.availableModels
@@ -688,10 +780,11 @@ class TtsManager(
         val modelsToTry = buildList {
             discoveredTtsModels.forEach { add(it) }
             add(GeminiTtsVoices.DEFAULT_MODEL)
-        }.distinct().take(3)
+        }.distinct().take(2)
         var lastReason = ""
 
         for (model in modelsToTry) {
+            if (System.currentTimeMillis() >= deadlineMs) break
             val resolvedVoice = if (model.contains("gemini", ignoreCase = true)) {
                 voiceName.ifBlank { "Aoede" }
             } else {
@@ -713,7 +806,7 @@ class TtsManager(
             }
 
             val attempt = runCatching {
-                AiApiClient.fastFailClient.newCall(reqBuilder.build()).execute().use { resp ->
+                ttsHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         val rawErr = resp.body?.string().orEmpty()
                         return@use ChannelAttemptResult(
@@ -739,7 +832,7 @@ class TtsManager(
 
             if (attempt.first.file != null) return attempt.first
             lastReason = attempt.first.diagnostic
-            if (attempt.second == 404) break
+            if (attempt.second in listOf(404, 401, 403, 429, -1)) break
         }
         return ChannelAttemptResult(null, lastReason.ifBlank { "Speech接口不支持" })
     }

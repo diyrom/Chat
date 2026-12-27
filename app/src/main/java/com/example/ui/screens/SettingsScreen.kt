@@ -256,9 +256,9 @@ fun SettingsScreen(
                             )
                         }
 
-                        if (preferences.ttsEngine != TtsEngineType.ANDROID_ENHANCED) {
+                        if (preferences.ttsEngine == TtsEngineType.OPENAI_COMPATIBLE) {
                             Text(
-                                text = "语气风格（情感停顿）",
+                                text = "语气风格（仅 gpt-4o-mini-tts 独立指令字段生效）",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
