@@ -101,6 +101,47 @@ class AutoModelRouterTest {
             RouteTaskType.VIDEO_GEN,
             AutoModelRouter.classifyIntent("帮我生成一段视频：夕阳下的海边", emptyList())
         )
+        assertEquals(
+            RouteTaskType.VIDEO_GEN,
+            AutoModelRouter.classifyIntent("生成视频：一只橘猫在草地上奔跑", emptyList())
+        )
+        assertEquals(
+            RouteTaskType.VIDEO_GEN,
+            AutoModelRouter.classifyIntent("帮我制作一个介绍咖啡的视频", emptyList())
+        )
+        // Questions about free/API video or image models must stay in chat even if video mode was left selected
+        assertEquals(
+            RouteTaskType.GENERAL_CHAT,
+            AutoModelRouter.classifyIntent(
+                "有没有免费的AI模型生成专门用来生成视频的",
+                emptyList(),
+                isVideoMode = true
+            )
+        )
+        assertEquals(
+            RouteTaskType.GENERAL_CHAT,
+            AutoModelRouter.classifyIntent(
+                "现在这些流行的AI有没有免费的，只要申请API KEY每天用八次十次，可以生成视频",
+                emptyList(),
+                isVideoMode = false
+            )
+        )
+        assertEquals(
+            RouteTaskType.GENERAL_CHAT,
+            AutoModelRouter.classifyIntent(
+                "推荐几个开源的文生视频模型",
+                emptyList(),
+                isVideoMode = true
+            )
+        )
+        assertEquals(
+            RouteTaskType.GENERAL_CHAT,
+            AutoModelRouter.classifyIntent(
+                "有没有免费生成图片的模型？",
+                emptyList(),
+                isVideoMode = false
+            )
+        )
     }
 
     @Test

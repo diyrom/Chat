@@ -141,20 +141,63 @@ object AutoModelRouter {
         return tags.take(2)
     }
 
+    private val QUESTION_ABOUT_MODEL_TERMS = listOf(
+        "免费", "收费", "价格", "多少钱", "费用", "付费", "限额", "额度", "次数", "每天用",
+        "api", "key", "接口", "申请", "注册", "调用", "接入", "中转", "代理",
+        "推荐", "对比", "比较", "区别", "评测", "排行", "哪个好", "好用", "最好",
+        "流行", "热门", "主流", "开源", "本地部署", "下载", "安装", "教程", "攻略",
+        "专门用来", "专门生成", "用于", "用来", "支持哪些", "支持什么",
+        "ai模型", "视频模型", "生图模型", "大模型", "哪些模型", "什么模型", "哪个模型",
+        "工具", "软件", "平台", "网站", "官网", "地址",
+        "free ", "pricing", "quota", "rate limit", "which model", "recommend", "tutorial"
+    )
+
+    private val VIDEO_CREATE_REGEX = Regex("""(?:生成|制作|做)(?:一段|一个|个)?[^。！？\n]{0,16}的视频""")
+
+    fun isMetaQuestionOrInquiry(prompt: String): Boolean {
+        val lower = prompt.trim().lowercase()
+        if (lower.isEmpty()) return false
+        // Respect explicit creation command with colon (e.g. "生成视频：夕阳下的海边") unless the body itself is clearly a question about models/APIs.
+        val explicitCreatePrefix = Regex("""^(?:请|麻烦|帮我|给我)?\s*(?:生成|制作|做)(?:一段|一个)?视频\s*[:：]""")
+        if (explicitCreatePrefix.containsMatchIn(lower)) {
+            val afterColon = lower.substringAfter('：', lower.substringAfter(':', "")).trim()
+            if (afterColon.isNotEmpty() && !QUESTION_ABOUT_MODEL_TERMS.any { afterColon.contains(it) }) {
+                return false
+            }
+            return QUESTION_ABOUT_MODEL_TERMS.any { afterColon.contains(it) }
+        }
+        if (QUESTION_ABOUT_MODEL_TERMS.any { lower.contains(it) }) return true
+        val interrogativeTerms = listOf(
+            "有没有", "有吗", "有哪些", "哪款", "哪个", "哪些", "哪种", "什么",
+            "怎么", "如何", "为什么", "为何", "是否", "是不是", "能不能", "可不可以",
+            "可以吗", "行吗", "好吗", "吗？", "吗?", "呢？", "呢?", "请问",
+            "is there", "are there", "how to", "what is", "which ai"
+        )
+        if (interrogativeTerms.any { lower.contains(it) }) return true
+        if (lower.endsWith("?") || lower.endsWith("？") || lower.endsWith("吗")) return true
+        return false
+    }
+
     fun classifyIntent(
         prompt: String,
         attachments: List<ChatAttachment>,
         isVideoMode: Boolean = false
     ): RouteTaskType {
-        if (isVideoMode) return RouteTaskType.VIDEO_GEN
         val lower = prompt.lowercase()
+        val isInquiry = isMetaQuestionOrInquiry(prompt)
+
+        // Only enter video generation when user is actually requesting a video to be created,
+        // never when asking questions about video AI models, APIs, free quotas, or pricing.
+        if (isVideoMode && !isInquiry) return RouteTaskType.VIDEO_GEN
 
         // Explicit video generation request
         val videoReq = listOf(
-            "生成视频", "制作视频", "做个视频", "做一个视频", "文生视频", "图生视频",
+            "生成视频", "生成一段视频", "制作视频", "做个视频", "做一个视频", "文生视频", "图生视频",
             "帮我生成一段视频", "generate video", "create a video", "make a video"
         )
-        if (videoReq.any { lower.contains(it) }) return RouteTaskType.VIDEO_GEN
+        if (!isInquiry && (videoReq.any { lower.contains(it) } || VIDEO_CREATE_REGEX.containsMatchIn(lower))) {
+            return RouteTaskType.VIDEO_GEN
+        }
 
         // Attachment-driven priority
         if (attachments.any { it.type == AttachmentType.IMAGE }) return RouteTaskType.VISION
@@ -168,7 +211,7 @@ object AutoModelRouter {
             "生成图片", "生成一张", "画一张", "画一幅", "画个", "帮我画", "文生图", "出图",
             "做一张海报", "生成海报", "generate image", "draw a ", "create an image"
         )
-        if (imageReq.any { lower.contains(it) }) return RouteTaskType.IMAGE_GEN
+        if (!isInquiry && imageReq.any { lower.contains(it) }) return RouteTaskType.IMAGE_GEN
 
         // Deep reasoning request
         val reasoningReq = listOf(

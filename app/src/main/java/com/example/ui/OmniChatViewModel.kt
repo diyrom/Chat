@@ -632,11 +632,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 navigateTo(AppScreen.PROVIDERS)
                 return
             }
+            val wasVideoMode = state.composerMode == ComposerMode.VIDEO
             val detectedTask = AutoModelRouter.classifyIntent(
                 prompt = prompt,
                 attachments = attachments,
-                isVideoMode = state.composerMode == ComposerMode.VIDEO
+                isVideoMode = wasVideoMode
             )
+            if (wasVideoMode && detectedTask != RouteTaskType.VIDEO_GEN) {
+                _uiState.update { it.copy(composerMode = ComposerMode.CHAT) }
+                showToast("已识别为问答咨询，自动切回对话模式")
+            }
 
             // Route video requests automatically to any configured video-capable provider
             if (detectedTask == RouteTaskType.VIDEO_GEN) {
@@ -648,7 +653,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 val targetVideoProvider = videoCandidates.firstOrNull()?.provider
                     ?: state.activeProvider
                     ?: readyProviders.first()
-                _uiState.update { it.copy(pendingAttachments = emptyList()) }
+                _uiState.update { it.copy(pendingAttachments = emptyList(), composerMode = ComposerMode.CHAT) }
                 submitVideoFromChat(
                     provider = targetVideoProvider,
                     prompt = prompt,
@@ -745,13 +750,18 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
 
         if (state.composerMode == ComposerMode.VIDEO) {
-            _uiState.update { it.copy(pendingAttachments = emptyList()) }
-            submitVideoFromChat(
-                provider = provider,
-                prompt = prompt,
-                referenceImage = attachments.firstOrNull { it.type == AttachmentType.IMAGE }
-            )
-            return
+            if (AutoModelRouter.isMetaQuestionOrInquiry(prompt)) {
+                _uiState.update { it.copy(composerMode = ComposerMode.CHAT) }
+                showToast("已识别为问答咨询，自动切回对话模式")
+            } else {
+                _uiState.update { it.copy(pendingAttachments = emptyList(), composerMode = ComposerMode.CHAT) }
+                submitVideoFromChat(
+                    provider = provider,
+                    prompt = prompt,
+                    referenceImage = attachments.firstOrNull { it.type == AttachmentType.IMAGE }
+                )
+                return
+            }
         }
 
         val activeModel = state.activeModel.ifBlank { provider.defaultModel }
