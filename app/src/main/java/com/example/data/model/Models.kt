@@ -163,6 +163,21 @@ object ProviderPresets {
             hint = "超低延迟推理引擎"
         ),
         ProviderPreset(
+            id = "huggingface",
+            name = "Hugging Face",
+            protocol = ApiProtocol.OPENAI_COMPATIBLE,
+            baseUrl = "https://router.huggingface.co/v1",
+            defaultModel = "deepseek-ai/DeepSeek-V3",
+            suggestedModels = listOf(
+                "deepseek-ai/DeepSeek-V3",
+                "deepseek-ai/DeepSeek-R1",
+                "Qwen/Qwen2.5-72B-Instruct",
+                "meta-llama/Llama-3.3-70B-Instruct"
+            ),
+            keyPlaceholder = "hf_...",
+            hint = "需使用 hf_ 开头令牌，并勾选 Inference Providers 权限"
+        ),
+        ProviderPreset(
             id = "ollama",
             name = "Ollama 本地服务",
             protocol = ApiProtocol.OPENAI_COMPATIBLE,

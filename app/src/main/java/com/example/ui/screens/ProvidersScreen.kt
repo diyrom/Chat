@@ -88,6 +88,7 @@ import com.example.data.model.ProviderConfig
 import com.example.data.model.ProviderPreset
 import com.example.data.model.ProviderPresets
 import com.example.data.model.VideoProtocol
+import com.example.data.remote.UrlResolver
 import com.example.data.remote.ConnectionTestResult
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.StatusAmber
@@ -531,7 +532,11 @@ private fun ProviderEditorSheet(
         id = initial?.id.orEmpty(),
         name = name.ifBlank { "自定义接口" },
         protocol = protocol,
-        baseUrl = baseUrl.trim(),
+        baseUrl = if (protocol == ApiProtocol.OPENAI_COMPATIBLE) {
+            UrlResolver.normalizeOpenAiBaseUrl(baseUrl)
+        } else {
+            baseUrl.trim()
+        },
         apiKey = apiKey.trim(),
         keyHint = initial?.keyHint.orEmpty(),
         defaultModel = defaultModel.trim(),
@@ -631,11 +636,21 @@ private fun ProviderEditorSheet(
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMono),
                 modifier = Modifier.fillMaxWidth().testTag("editor_baseurl_input")
             )
+            if (protocol == ApiProtocol.OPENAI_COMPATIBLE &&
+                UrlResolver.isHuggingFaceUrl(baseUrl) &&
+                UrlResolver.normalizeOpenAiBaseUrl(baseUrl) != baseUrl.trim().trimEnd('/')
+            ) {
+                Text(
+                    text = "已自动适配 Hugging Face 推理路由：https://router.huggingface.co/v1",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
             OutlinedTextField(
                 value = apiKey,
                 onValueChange = { apiKey = it },
                 label = { Text("API Key 密钥") },
-                placeholder = { Text("sk-... / AIzaSy... / sk-ant-...") },
+                placeholder = { Text("sk-... / AIzaSy... / hf_...") },
                 singleLine = true,
                 visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
@@ -649,6 +664,19 @@ private fun ProviderEditorSheet(
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMono),
                 modifier = Modifier.fillMaxWidth().testTag("editor_apikey_input")
             )
+            if (UrlResolver.isHuggingFaceUrl(baseUrl) && apiKey.trim().startsWith("HFAK", ignoreCase = true)) {
+                Text(
+                    text = "提示：HFAK 开头是 S3 存储密钥 ID，无法用于对话；请改填 hf_ 开头的 Access Token，并勾选 Inference Providers 权限。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            } else if (UrlResolver.isHuggingFaceUrl(baseUrl)) {
+                Text(
+                    text = "提示：Hugging Face Fine-grained 令牌需勾选「Make calls to Inference Providers」。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

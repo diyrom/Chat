@@ -687,11 +687,21 @@ object AiApiClient {
         }
     }
 
+    fun validateHuggingFaceToken(baseUrl: String, apiKey: String): String? {
+        if (!UrlResolver.isHuggingFaceUrl(baseUrl)) return null
+        val key = apiKey.trim()
+        if (key.startsWith("HFAK", ignoreCase = true)) {
+            return "你填的是 Hugging Face 的 S3 密钥 ID（HFAK 开头），不能用于对话/推理接口。请改填以 hf_ 开头的 Access Token（新建令牌时只完整显示一次，忘记可点右侧「⋮」重新生成）。"
+        }
+        return null
+    }
+
     suspend fun fetchModels(provider: ProviderConfig): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
             if (!UrlResolver.isValidHttpUrl(provider.baseUrl)) {
                 error("API 地址格式无效，请以 https:// 或 http:// 开头")
             }
+            validateHuggingFaceToken(provider.baseUrl, provider.apiKey)?.let { error(it) }
             val models = mutableListOf<String>()
             when (provider.protocol) {
                 ApiProtocol.GEMINI_NATIVE -> {
@@ -722,6 +732,7 @@ object AiApiClient {
                     }
                 }
                 ApiProtocol.OPENAI_COMPATIBLE -> {
+                    val isHf = UrlResolver.isHuggingFaceUrl(provider.baseUrl)
                     val reqBuilder = Request.Builder()
                         .get()
                         .url(UrlResolver.openAiModelsUrl(provider.baseUrl))
@@ -730,7 +741,13 @@ object AiApiClient {
                     }
                     httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         val raw = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) error(formatHttpError(resp.code, raw))
+                        if (!resp.isSuccessful) {
+                            val baseMsg = formatHttpError(resp.code, raw)
+                            if (isHf && (resp.code == 401 || resp.code == 403)) {
+                                error("$baseMsg。请确认填写的是 hf_ 开头的令牌，并在 Hugging Face 令牌权限中勾选「Make calls to Inference Providers」。")
+                            }
+                            error(baseMsg)
+                        }
                         val json = JSONObject(raw)
                         val arr = json.optJSONArray("data")
                         if (arr != null) {
@@ -766,16 +783,57 @@ object AiApiClient {
         }
     }
 
+    private fun verifyHuggingFaceToken(apiKey: String): String? {
+        val key = apiKey.trim()
+        if (key.isEmpty()) {
+            return "请填写以 hf_ 开头的 Hugging Face Access Token"
+        }
+        return runCatching {
+            val req = Request.Builder()
+                .get()
+                .url("https://huggingface.co/api/whoami-v2")
+                .header("Authorization", "Bearer $key")
+                .build()
+            probeClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401) {
+                    "Hugging Face Token 无效或已失效 (401)，请填写有效的 hf_ 开头令牌"
+                } else null
+            }
+        }.getOrNull()
+    }
+
     suspend fun testConnection(provider: ProviderConfig): ConnectionTestResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
+        validateHuggingFaceToken(provider.baseUrl, provider.apiKey)?.let { hint ->
+            return@withContext ConnectionTestResult(
+                ok = false,
+                latencyMs = System.currentTimeMillis() - start,
+                message = hint
+            )
+        }
         val modelsResult = fetchModels(provider)
         val latency = System.currentTimeMillis() - start
         modelsResult.fold(
             onSuccess = { models ->
+                if (provider.protocol == ApiProtocol.OPENAI_COMPATIBLE &&
+                    UrlResolver.isHuggingFaceUrl(provider.baseUrl)
+                ) {
+                    verifyHuggingFaceToken(provider.apiKey)?.let { tokenErr ->
+                        return@withContext ConnectionTestResult(
+                            ok = false,
+                            latencyMs = System.currentTimeMillis() - start,
+                            message = tokenErr,
+                            discoveredModels = models
+                        )
+                    }
+                }
+                val hfNote = if (UrlResolver.isHuggingFaceUrl(provider.baseUrl)) {
+                    "（请确保令牌已勾选 Inference Providers 权限）"
+                } else ""
                 val msg = if (models.isNotEmpty()) {
-                    "连接成功！共发现 ${models.size} 个可用模型"
+                    "连接成功！共发现 ${models.size} 个可用模型$hfNote"
                 } else {
-                    "连接成功，接口响应正常"
+                    "连接成功，接口响应正常$hfNote"
                 }
                 ConnectionTestResult(ok = true, latencyMs = latency, message = msg, discoveredModels = models)
             },
