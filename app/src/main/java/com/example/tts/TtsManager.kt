@@ -56,7 +56,6 @@ private data class ChannelAttemptResult(
 
 class TtsManager(
     context: Context,
-    private val sherpaTtsManager: SherpaTtsManager? = null,
     private val onError: (String) -> Unit,
     private val onNotice: (String) -> Unit = onError
 ) {
@@ -112,6 +111,16 @@ class TtsManager(
 
     init {
         initAndroidTts()
+        // Automatically reclaim disk space if the removed Kokoro offline TTS pack was previously downloaded.
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val legacyTtsDir = File(appContext.filesDir, "sherpa_tts_models")
+                if (legacyTtsDir.exists()) legacyTtsDir.deleteRecursively()
+                val legacyCache = appContext.cacheDir.listFiles()
+                    ?.filter { it.name.startsWith("sherpa_tts_stage_") }
+                legacyCache?.forEach { it.deleteRecursively() }
+            }
+        }
     }
 
     private fun initAndroidTts() {
@@ -253,8 +262,7 @@ class TtsManager(
         geminiApiKey: String = "",
         geminiVoice: String = "Aoede",
         toneStyle: TtsToneStyle = TtsToneStyle.NATURAL,
-        geminiCandidates: List<GeminiTtsCandidate> = emptyList(),
-        sherpaTtsSpeakerId: Int = SherpaTtsModelCatalog.DEFAULT_SPEAKER_ID
+        geminiCandidates: List<GeminiTtsCandidate> = emptyList()
     ) {
         if (_state.value.activeMessageId == messageId &&
             (_state.value.isSpeaking || _state.value.isSynthesizing)
@@ -294,20 +302,14 @@ class TtsManager(
                     _state.update {
                         it.copy(lastDiagnostic = "未在「接口管理」找到含 Gemini 模型或自定义中转的接口，请先配置。")
                     }
-                    fallbackToOfflinePreferred(
+                    fallbackToAndroidTts(
                         messageId = messageId,
                         rawText = rawText,
-                        naturalText = naturalText,
                         skipCodeBlocks = skipCodeBlocks,
                         speechRate = speechRate,
                         pitch = pitch,
                         systemVoiceName = systemVoiceName,
-                        sherpaTtsSpeakerId = sherpaTtsSpeakerId,
-                        notice = if (sherpaTtsManager?.isModelReady() == true) {
-                            "未在「接口管理」发现 Gemini 代理，已切换 Kokoro 离线神经语音"
-                        } else {
-                            "未在「接口管理」发现 Gemini 或中转代理，已切换本机自然语音朗读"
-                        }
+                        notice = "未在「接口管理」发现 Gemini 或中转代理，已切换本机自然语音朗读"
                     )
                     return
                 }
@@ -321,33 +323,8 @@ class TtsManager(
                     skipCodeBlocks = skipCodeBlocks,
                     speechRate = speechRate,
                     pitch = pitch,
-                    systemVoiceName = systemVoiceName,
-                    sherpaTtsSpeakerId = sherpaTtsSpeakerId
+                    systemVoiceName = systemVoiceName
                 )
-            }
-            TtsEngineType.SHERPA_LOCAL_TTS -> {
-                if (sherpaTtsManager?.isModelReady() == true) {
-                    speakWithSherpaLocal(
-                        messageId = messageId,
-                        rawText = rawText,
-                        naturalText = naturalText,
-                        speakerId = sherpaTtsSpeakerId,
-                        speed = speechRate,
-                        skipCodeBlocks = skipCodeBlocks,
-                        pitch = pitch,
-                        systemVoiceName = systemVoiceName
-                    )
-                } else {
-                    fallbackToAndroidTts(
-                        messageId = messageId,
-                        rawText = rawText,
-                        skipCodeBlocks = skipCodeBlocks,
-                        speechRate = speechRate,
-                        pitch = pitch,
-                        systemVoiceName = systemVoiceName,
-                        notice = "尚未下载 Kokoro 离线神经语音包（可在偏好设置下载），暂用本机系统语音"
-                    )
-                }
             }
             TtsEngineType.OPENAI_COMPATIBLE -> {
                 if (!UrlResolver.isValidHttpUrl(apiBaseUrl)) {
@@ -407,100 +384,6 @@ class TtsManager(
         )
     }
 
-    private fun fallbackToOfflinePreferred(
-        messageId: String,
-        rawText: String,
-        naturalText: String,
-        skipCodeBlocks: Boolean,
-        speechRate: Float,
-        pitch: Float,
-        systemVoiceName: String,
-        sherpaTtsSpeakerId: Int,
-        notice: String
-    ) {
-        if (sherpaTtsManager?.isModelReady() == true) {
-            onNotice(notice)
-            speakWithSherpaLocal(
-                messageId = messageId,
-                rawText = rawText,
-                naturalText = naturalText,
-                speakerId = sherpaTtsSpeakerId,
-                speed = speechRate,
-                skipCodeBlocks = skipCodeBlocks,
-                pitch = pitch,
-                systemVoiceName = systemVoiceName
-            )
-        } else {
-            fallbackToAndroidTts(
-                messageId = messageId,
-                rawText = rawText,
-                skipCodeBlocks = skipCodeBlocks,
-                speechRate = speechRate,
-                pitch = pitch,
-                systemVoiceName = systemVoiceName,
-                notice = notice
-            )
-        }
-    }
-
-    private fun speakWithSherpaLocal(
-        messageId: String,
-        rawText: String,
-        naturalText: String,
-        speakerId: Int,
-        speed: Float,
-        skipCodeBlocks: Boolean,
-        pitch: Float,
-        systemVoiceName: String
-    ) {
-        val manager = sherpaTtsManager ?: return fallbackToAndroidTts(
-            messageId = messageId,
-            rawText = rawText,
-            skipCodeBlocks = skipCodeBlocks,
-            speechRate = speed,
-            pitch = pitch,
-            systemVoiceName = systemVoiceName,
-            notice = "离线神经语音模块未初始化，已切换本机系统语音"
-        )
-        val speakerLabel = SherpaTtsModelCatalog.speakerById(speakerId).label
-        _state.update {
-            it.copy(
-                isSynthesizing = true,
-                isSpeaking = false,
-                activeMessageId = messageId,
-                currentStatusText = "正在本地生成「$speakerLabel」离线神经语音..."
-            )
-        }
-        synthJob = scope.launch {
-            val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
-            val outFile = File(cacheDir, "sherpa_tts_${messageId.take(8)}_${System.currentTimeMillis()}.wav")
-            val result = manager.synthesizeToWavFile(
-                text = naturalText.take(2800),
-                speakerId = speakerId,
-                speed = speed,
-                outputFile = outFile
-            )
-            result.fold(
-                onSuccess = { file ->
-                    playAudioFile(messageId, file, "正在离线播放「$speakerLabel」...")
-                },
-                onFailure = { err ->
-                    if (err is kotlinx.coroutines.CancellationException) return@fold
-                    runCatching { outFile.delete() }
-                    fallbackToAndroidTts(
-                        messageId = messageId,
-                        rawText = rawText,
-                        skipCodeBlocks = skipCodeBlocks,
-                        speechRate = speed,
-                        pitch = pitch,
-                        systemVoiceName = systemVoiceName,
-                        notice = "离线神经语音合成异常(${err.message ?: "请检查模型包"})，已回退系统语音"
-                    )
-                }
-            )
-        }
-    }
-
     private fun speakWithGeminiCandidates(
         messageId: String,
         rawText: String,
@@ -511,8 +394,7 @@ class TtsManager(
         skipCodeBlocks: Boolean,
         speechRate: Float,
         pitch: Float,
-        systemVoiceName: String,
-        sherpaTtsSpeakerId: Int
+        systemVoiceName: String
     ) {
         val now = System.currentTimeMillis()
         val activeCandidates = candidates.filter { c ->
@@ -524,18 +406,14 @@ class TtsManager(
                 .orEmpty()
                 .ifBlank { "云端语音代理暂不可用或额度已用完（冷却中）" }
             _state.update { it.copy(lastDiagnostic = cachedReason) }
-            val useKokoro = sherpaTtsManager?.isModelReady() == true
-            fallbackToOfflinePreferred(
+            fallbackToAndroidTts(
                 messageId = messageId,
                 rawText = rawText,
-                naturalText = naturalText,
                 skipCodeBlocks = skipCodeBlocks,
                 speechRate = speechRate,
                 pitch = pitch,
                 systemVoiceName = systemVoiceName,
-                sherpaTtsSpeakerId = sherpaTtsSpeakerId,
-                notice = if (useKokoro) "云端语音冷却中，已秒切 Kokoro 离线神经语音"
-                else "云端语音冷却中，已秒切本机自然语音朗读"
+                notice = "云端语音冷却中，已秒切本机自然语音朗读"
             )
             return
         }
@@ -606,23 +484,18 @@ class TtsManager(
                     if (err is kotlinx.coroutines.CancellationException) return@fold
                     val diag = err.message.orEmpty().ifBlank { diagNotes.joinToString("；") }
                     _state.update { it.copy(lastDiagnostic = diag) }
-                    val useKokoro = sherpaTtsManager?.isModelReady() == true
                     val noticeMsg = if (isQuota429(diag)) {
-                        if (useKokoro) "Gemini 语音触发限流 (429)，已秒切 Kokoro 离线神经语音"
-                        else "Gemini 语音模型触发免费额度限流 (429)，已秒切本机自然语音朗读"
+                        "Gemini 语音模型触发免费额度限流 (429)，已秒切本机自然语音朗读"
                     } else {
-                        if (useKokoro) "当前代理暂未返回语音，已切换 Kokoro 离线神经语音"
-                        else "当前代理暂未返回语音（已切换本机自然语音，可在偏好设置查看原因）"
+                        "当前代理暂未返回语音（已切换本机自然语音，可在偏好设置查看原因）"
                     }
-                    fallbackToOfflinePreferred(
+                    fallbackToAndroidTts(
                         messageId = messageId,
                         rawText = rawText,
-                        naturalText = naturalText,
                         skipCodeBlocks = skipCodeBlocks,
                         speechRate = speechRate,
                         pitch = pitch,
                         systemVoiceName = systemVoiceName,
-                        sherpaTtsSpeakerId = sherpaTtsSpeakerId,
                         notice = noticeMsg
                     )
                 }

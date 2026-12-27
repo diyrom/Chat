@@ -73,8 +73,6 @@ import com.example.speech.SttMode
 import com.example.speech.SttRuntimeStatus
 import com.example.speech.VoiceLanguageMode
 import com.example.tts.GeminiTtsVoices
-import com.example.tts.SherpaTtsDownloadSource
-import com.example.tts.SherpaTtsUiState
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsPresets
 import com.example.tts.TtsToneStyle
@@ -111,12 +109,6 @@ fun SettingsScreen(
     onPreviewVoice: () -> Unit,
     onRetryVoiceAfterResetCooldown: () -> Unit,
     onStopVoice: () -> Unit,
-    sherpaTtsState: SherpaTtsUiState,
-    onSherpaTtsSpeakerChange: (Int) -> Unit,
-    onSherpaTtsDownloadConfigChange: (SherpaTtsDownloadSource, String) -> Unit,
-    onDownloadSherpaTts: () -> Unit,
-    onCancelSherpaTtsDownload: () -> Unit,
-    onDeleteSherpaTtsModel: () -> Unit,
     sherpaState: SherpaModelUiState,
     sttRuntimeStatus: SttRuntimeStatus,
     onSttModeChange: (SttMode) -> Unit,
@@ -239,7 +231,7 @@ fun SettingsScreen(
                         }
 
                         Text(
-                            text = "本机系统语音容易僵硬。现在可直接下载「离线神经语音 (Kokoro)」（100% 离线开源免费、内置 8 位自然中文人声），也支持「Gemini 真人语音」（触发限流时自动秒切已下载的 Kokoro 离线语音）或「云端开源语音」。",
+                            text = "本机离线语音容易僵硬。想获得最接近真人的呼吸感与情感语气，推荐选择「Gemini 真人语音」（直接复用你已配置的 Gemini Key），或「开源神经语音」中的硅基流动 CosyVoice2 / 自建 Kokoro、Fish Speech、ChatTTS。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -374,14 +366,9 @@ fun SettingsScreen(
                                                     Text("立即重试", maxLines = 1)
                                                 }
                                                 OutlinedButton(
-                                                    onClick = { onTtsEngineChange(TtsEngineType.SHERPA_LOCAL_TTS) }
-                                                ) {
-                                                    Text("改用离线神经语音", maxLines = 1)
-                                                }
-                                                OutlinedButton(
                                                     onClick = { onTtsEngineChange(TtsEngineType.OPENAI_COMPATIBLE) }
                                                 ) {
-                                                    Text("改用云端开源语音", maxLines = 1)
+                                                    Text("改用开源语音", maxLines = 1)
                                                 }
                                             }
                                         }
@@ -405,21 +392,6 @@ fun SettingsScreen(
                                     }
                                 }
                             }
-                        }
-
-                        AnimatedVisibility(
-                            visible = preferences.ttsEngine == TtsEngineType.SHERPA_LOCAL_TTS ||
-                                preferences.ttsEngine == TtsEngineType.GEMINI_TTS
-                        ) {
-                            SherpaTtsSettingsCard(
-                                preferences = preferences,
-                                sherpaTtsState = sherpaTtsState,
-                                onSpeakerChange = onSherpaTtsSpeakerChange,
-                                onDownloadConfigChange = onSherpaTtsDownloadConfigChange,
-                                onDownloadOrUpdate = onDownloadSherpaTts,
-                                onCancelDownload = onCancelSherpaTtsDownload,
-                                onDeleteModel = onDeleteSherpaTtsModel
-                            )
                         }
 
                         Row(

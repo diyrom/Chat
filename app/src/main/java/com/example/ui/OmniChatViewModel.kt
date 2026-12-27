@@ -49,9 +49,6 @@ import com.example.speech.SttRuntimeStatus
 import com.example.speech.VoiceLanguageMode
 import com.example.tts.GeminiTtsCandidate
 import com.example.tts.GeminiTtsResolver
-import com.example.tts.SherpaTtsDownloadSource
-import com.example.tts.SherpaTtsManager
-import com.example.tts.SherpaTtsUiState
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsManager
 import com.example.tts.TtsPresets
@@ -131,12 +128,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         preferencesStore = PreferencesStore(application)
     )
 
-    val sherpaTtsManager = SherpaTtsManager(application)
-    val sherpaTtsState: StateFlow<SherpaTtsUiState> = sherpaTtsManager.state
-
     val ttsManager = TtsManager(
         context = application,
-        sherpaTtsManager = sherpaTtsManager,
         onError = { msg -> showToast(msg) },
         onNotice = { msg -> showToast(msg) }
     )
@@ -1567,8 +1560,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             geminiApiKey = topCandidate?.apiKey.orEmpty(),
             geminiVoice = prefs.ttsGeminiVoice,
             toneStyle = tone,
-            geminiCandidates = candidates,
-            sherpaTtsSpeakerId = prefs.sherpaTtsSpeakerId
+            geminiCandidates = candidates
         )
     }
 
@@ -1732,35 +1724,6 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     fun updateTtsToneStyle(styleId: String) {
         viewModelScope.launch { repository.preferencesStore.setTtsToneStyle(styleId) }
-    }
-
-    fun updateSherpaTtsSpeakerId(speakerId: Int) {
-        viewModelScope.launch { repository.preferencesStore.setSherpaTtsSpeakerId(speakerId) }
-    }
-
-    fun updateSherpaTtsDownloadConfig(source: SherpaTtsDownloadSource, customUrl: String) {
-        viewModelScope.launch { repository.preferencesStore.setSherpaTtsDownloadConfig(source, customUrl) }
-    }
-
-    fun downloadSherpaTtsModel() {
-        val prefs = _uiState.value.preferences
-        sherpaTtsManager.downloadOrUpdateModel(
-            source = prefs.sherpaTtsDownloadSource,
-            customUrl = prefs.sherpaTtsCustomUrl
-        ) { ok, msg ->
-            showToast(msg)
-            if (ok) refreshStorageSummary()
-        }
-    }
-
-    fun cancelSherpaTtsDownload() {
-        sherpaTtsManager.cancelDownload()
-    }
-
-    fun deleteSherpaTtsModel() {
-        sherpaTtsManager.deleteModel()
-        refreshStorageSummary()
-        showToast("已清除 Kokoro 离线神经语音包")
     }
 
     fun saveTtsApiConfig(baseUrl: String, model: String, voice: String, newApiKey: String) {
@@ -2326,7 +2289,6 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         liveCallController.endCall()
         sttCoordinator.sherpaManager.releaseRecognizer()
-        sherpaTtsManager.releaseTts()
         ttsManager.release()
         super.onCleared()
     }
