@@ -147,7 +147,15 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.runtime.rememberUpdatedState
+import com.example.call.LiveCallMode
 import com.example.routing.ModelHealthRecord
+import com.example.speech.SttEngineCoordinator
+import com.example.speech.SttMode
 import com.example.speech.VoiceInputController
 import com.example.speech.VoiceInputState
 import com.example.speech.VoiceLanguageMode
@@ -190,6 +198,10 @@ fun ChatScreen(
     onConfirmCleanupDeleteAll: () -> Unit = {},
     onDismissCleanup: () -> Unit,
     onResolvePendingWeather: () -> Unit = {},
+    sttCoordinator: SttEngineCoordinator,
+    onSttModeChange: (SttMode) -> Unit,
+    onSttLanguageChange: (VoiceLanguageMode) -> Unit,
+    onStartLiveCall: (LiveCallMode) -> Unit,
     onShowToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -216,15 +228,31 @@ fun ChatScreen(
         }
     }
 
-    val voiceController = remember(context) {
+    val latestProviders by rememberUpdatedState(state.providers)
+    val latestActiveProviderId by rememberUpdatedState(state.activeProvider?.id)
+    val latestSttMode by rememberUpdatedState(state.preferences.sttMode)
+    val latestPreferredSttProviderId by rememberUpdatedState(state.preferences.preferredSttProviderId)
+
+    val voiceController = remember(context, sttCoordinator) {
         VoiceInputController(
             context = context,
+            sttCoordinator = sttCoordinator,
+            providersProvider = { latestProviders },
+            activeProviderIdProvider = { latestActiveProviderId },
+            sttModeProvider = { latestSttMode },
+            preferredSttProviderIdProvider = { latestPreferredSttProviderId },
+            onNotice = onShowToast,
             onFinalResult = { spoken -> appendRecognizedText(spoken) }
         )
     }
     var voiceState by remember { mutableStateOf(VoiceInputState()) }
     LaunchedEffect(voiceController) {
         voiceController.state.collect { voiceState = it }
+    }
+    LaunchedEffect(state.preferences.sttLanguageMode) {
+        if (voiceState.languageMode != state.preferences.sttLanguageMode && !voiceState.isListening) {
+            voiceController.setLanguageMode(state.preferences.sttLanguageMode)
+        }
     }
     DisposableEffect(voiceController) {
         onDispose { voiceController.release() }
@@ -262,14 +290,16 @@ fun ChatScreen(
         }
     }
 
+    var pendingMicAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
     fun startVoiceRecognition() {
-        if (voiceController.isAvailable()) {
-            voiceController.start(voiceState.languageMode)
+        if (state.preferences.sttMode != SttMode.SYSTEM_NATIVE || voiceController.isSystemSpeechAvailable()) {
+            voiceController.start(state.preferences.sttLanguageMode)
         } else {
             runCatching {
-                systemSpeechLauncher.launch(VoiceInputController.buildRecognizerIntent(voiceState.languageMode))
+                systemSpeechLauncher.launch(VoiceInputController.buildRecognizerIntent(state.preferences.sttLanguageMode))
             }.onFailure {
-                onShowToast("当前设备未安装语音识别组件（如 Google 语音或系统语音输入）")
+                onShowToast("当前设备未安装系统语音组件，可切到「智能接力」或「本地 Sherpa-ONNX」")
             }
         }
     }
@@ -277,10 +307,25 @@ fun ChatScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val action = pendingMicAction
+        pendingMicAction = null
         if (granted) {
-            startVoiceRecognition()
+            action?.invoke() ?: startVoiceRecognition()
         } else {
-            onShowToast("需要麦克风权限才能使用语音输入对话")
+            onShowToast("需要麦克风权限才能使用语音输入与通话")
+        }
+    }
+
+    fun runWithMicPermission(action: () -> Unit) {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            action()
+        } else {
+            pendingMicAction = action
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -289,15 +334,18 @@ fun ChatScreen(
             voiceController.stop()
             return
         }
-        val hasPerm = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasPerm) {
-            startVoiceRecognition()
-        } else {
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        if (voiceState.isProcessing) {
+            voiceController.cancel()
+            return
         }
+        runWithMicPermission { startVoiceRecognition() }
+    }
+
+    fun onLaunchLiveCall(mode: LiveCallMode) {
+        if (voiceState.isListening || voiceState.isProcessing) {
+            voiceController.cancel()
+        }
+        runWithMicPermission { onStartLiveCall(mode) }
     }
 
     val imagePicker = rememberLauncherForActivityResult(
@@ -540,6 +588,7 @@ fun ChatScreen(
                     isKeyReady = state.providers.any { it.hasKeyOrLocal },
                     onMenuClick = { scope.launch { drawerState.open() } },
                     onModelPillClick = { showModelSwitcher = true },
+                    onVoiceCallClick = { onLaunchLiveCall(LiveCallMode.VOICE_CALL) },
                     onNewChatClick = onNewChat,
                     onProvidersClick = { onNavigate(AppScreen.PROVIDERS) }
                 )
@@ -566,6 +615,8 @@ fun ChatScreen(
                             hasActiveProvider = state.activeProvider?.hasKeyOrLocal == true,
                             onSetupApiClick = { onNavigate(AppScreen.PROVIDERS) },
                             onOpenVideoStudio = { onNavigate(AppScreen.VIDEO_STUDIO) },
+                            onStartVoiceCall = { onLaunchLiveCall(LiveCallMode.VOICE_CALL) },
+                            onStartVideoCall = { onLaunchLiveCall(LiveCallMode.VIDEO_CALL) },
                             onQuickPrompt = { prompt, switchVideo ->
                                 if (switchVideo) onComposerModeChange(ComposerMode.VIDEO)
                                 inputText = prompt
@@ -648,10 +699,22 @@ fun ChatScreen(
                     )
                 }
 
-                AnimatedVisibility(visible = voiceState.isListening || voiceState.errorMessage != null) {
+                AnimatedVisibility(visible = voiceState.isListening || voiceState.isProcessing || voiceState.errorMessage != null) {
                     VoiceListeningBar(
                         voiceState = voiceState,
-                        onLanguageChange = { mode -> voiceController.setLanguageMode(mode) },
+                        sttMode = state.preferences.sttMode,
+                        onSttModeChange = { mode ->
+                            onSttModeChange(mode)
+                            voiceController.clearError()
+                        },
+                        onLanguageChange = { mode ->
+                            onSttLanguageChange(mode)
+                            voiceController.setLanguageMode(mode)
+                        },
+                        onOpenSherpaSettings = {
+                            voiceController.clearError()
+                            onNavigate(AppScreen.SETTINGS)
+                        },
                         onOpenSystemFallback = {
                             voiceController.clearError()
                             runCatching {
@@ -664,6 +727,7 @@ fun ChatScreen(
                         },
                         onStopOrDismiss = {
                             if (voiceState.isListening) voiceController.stop()
+                            else if (voiceState.isProcessing) voiceController.cancel()
                             else voiceController.clearError()
                         }
                     )
@@ -684,6 +748,8 @@ fun ChatScreen(
                     voiceLanguageShort = voiceState.languageMode.shortLabel,
                     onAttachClick = { showAttachSheet = true },
                     onMicClick = { onMicClick() },
+                    onVoiceCallClick = { onLaunchLiveCall(LiveCallMode.VOICE_CALL) },
+                    onVideoCallClick = { onLaunchLiveCall(LiveCallMode.VIDEO_CALL) },
                     onSendClick = {
                         if (voiceState.isListening) voiceController.stop()
                         val toSend = inputText
@@ -814,6 +880,7 @@ private fun ChatTopBar(
     isKeyReady: Boolean,
     onMenuClick: () -> Unit,
     onModelPillClick: () -> Unit,
+    onVoiceCallClick: () -> Unit,
     onNewChatClick: () -> Unit,
     onProvidersClick: () -> Unit
 ) {
@@ -880,7 +947,7 @@ private fun ChatTopBar(
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 170.dp)
+                        modifier = Modifier.widthIn(max = 148.dp)
                     )
                     Icon(
                         imageVector = Icons.Rounded.ExpandMore,
@@ -892,6 +959,16 @@ private fun ChatTopBar(
             }
         }
 
+        IconButton(
+            onClick = onVoiceCallClick,
+            modifier = Modifier.testTag("top_voice_call_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Call,
+                contentDescription = "实时语音/视频通话",
+                tint = MaterialTheme.colorScheme.primary
+            )
+        }
         IconButton(
             onClick = onNewChatClick,
             modifier = Modifier.testTag("top_new_chat_button")
@@ -929,6 +1006,8 @@ private fun EmptyChatWelcome(
     hasActiveProvider: Boolean,
     onSetupApiClick: () -> Unit,
     onOpenVideoStudio: () -> Unit,
+    onStartVoiceCall: () -> Unit,
+    onStartVideoCall: () -> Unit,
     onQuickPrompt: (String, Boolean) -> Unit
 ) {
     val previewPainter = if (LocalInspectionMode.current) {
@@ -1030,6 +1109,22 @@ private fun EmptyChatWelcome(
         item {
             Spacer(Modifier.height(6.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QuickSuggestionCard(
+                        icon = Icons.Rounded.Call,
+                        title = "实时语音电话",
+                        prompt = "语音通话",
+                        onClick = { onStartVoiceCall() },
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickSuggestionCard(
+                        icon = Icons.Rounded.Videocam,
+                        title = "视频识物解答",
+                        prompt = "视频识别",
+                        onClick = { onStartVideoCall() },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     QuickSuggestionCard(
                         icon = Icons.Rounded.Code,
@@ -1473,7 +1568,10 @@ private fun StreamingPulseDots() {
 @Composable
 private fun VoiceListeningBar(
     voiceState: VoiceInputState,
+    sttMode: SttMode,
+    onSttModeChange: (SttMode) -> Unit,
     onLanguageChange: (VoiceLanguageMode) -> Unit,
+    onOpenSherpaSettings: () -> Unit,
     onOpenSystemFallback: () -> Unit,
     onStopOrDismiss: () -> Unit
 ) {
@@ -1482,10 +1580,10 @@ private fun VoiceListeningBar(
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp),
         shape = RoundedCornerShape(14.dp),
-        color = if (voiceState.isListening) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
-        } else {
-            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
+        color = when {
+            voiceState.isListening || voiceState.isProcessing ->
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
+            else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
         },
         tonalElevation = 2.dp
     ) {
@@ -1500,26 +1598,43 @@ private fun VoiceListeningBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = if (voiceState.isListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
-                    contentDescription = null,
-                    tint = if (voiceState.isListening) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.size(18.dp)
-                )
+                if (voiceState.isProcessing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (voiceState.isListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                        contentDescription = null,
+                        tint = if (voiceState.isListening) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
                 Text(
                     text = when {
+                        voiceState.isProcessing -> voiceState.statusHint.ifBlank { "正在识别语音..." }
                         voiceState.partialText.isNotBlank() -> voiceState.partialText
-                        voiceState.isListening -> "正在聆听（${voiceState.languageMode.label}），请说话..."
+                        voiceState.isListening -> "正在聆听（${sttMode.shortLabel} · ${voiceState.languageMode.shortLabel}），请说话..."
                         else -> voiceState.errorMessage.orEmpty()
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (voiceState.isListening) MaterialTheme.colorScheme.onPrimaryContainer
-                    else MaterialTheme.colorScheme.onErrorContainer,
+                    color = if (voiceState.isListening || voiceState.isProcessing) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    },
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (voiceState.suggestDownloadSherpa) {
+                    TextButton(onClick = onOpenSherpaSettings) {
+                        Text("下载离线包", fontSize = 12.sp)
+                    }
+                }
                 if (voiceState.needsSystemFallback) {
                     TextButton(onClick = onOpenSystemFallback) {
                         Text("系统语音", fontSize = 12.sp)
@@ -1529,14 +1644,33 @@ private fun VoiceListeningBar(
                     Icon(
                         imageVector = if (voiceState.isListening) Icons.Rounded.StopCircle else Icons.Rounded.Close,
                         contentDescription = if (voiceState.isListening) "结束录音" else "关闭提示",
-                        tint = if (voiceState.isListening) MaterialTheme.colorScheme.onPrimaryContainer
-                        else MaterialTheme.colorScheme.onErrorContainer,
+                        tint = if (voiceState.isListening || voiceState.isProcessing) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        },
                         modifier = Modifier.size(19.dp)
                     )
                 }
             }
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SttMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = sttMode == mode,
+                        onClick = { onSttModeChange(mode) },
+                        label = { Text(mode.shortLabel, fontSize = 11.sp) }
+                    )
+                }
+            }
+
             if (voiceState.isListening) {
                 Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1568,6 +1702,8 @@ private fun ChatComposerBar(
     voiceLanguageShort: String,
     onAttachClick: () -> Unit,
     onMicClick: () -> Unit,
+    onVoiceCallClick: () -> Unit,
+    onVideoCallClick: () -> Unit,
     onSendClick: () -> Unit,
     onStopClick: () -> Unit
 ) {
@@ -1646,6 +1782,7 @@ private fun ChatComposerBar(
             }
 
             Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1666,6 +1803,24 @@ private fun ChatComposerBar(
                         Icon(Icons.Rounded.MovieCreation, contentDescription = null, modifier = Modifier.size(15.dp))
                     },
                     modifier = Modifier.testTag("mode_video_chip")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onVoiceCallClick,
+                    label = { Text("语音通话") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Call, contentDescription = null, modifier = Modifier.size(15.dp))
+                    },
+                    modifier = Modifier.testTag("mode_voice_call_chip")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onVideoCallClick,
+                    label = { Text("视频识物") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Videocam, contentDescription = null, modifier = Modifier.size(15.dp))
+                    },
+                    modifier = Modifier.testTag("mode_video_call_chip")
                 )
             }
 

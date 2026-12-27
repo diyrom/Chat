@@ -10,6 +10,9 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.speech.SherpaDownloadSource
+import com.example.speech.SttMode
+import com.example.speech.VoiceLanguageMode
 import com.example.tts.TtsEngineType
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -38,7 +41,13 @@ data class AppPreferences(
     val ttsApiVoice: String = "FunAudioLLM/CosyVoice2-0.5B:anna",
     val ttsApiKeyHint: String = "",
     val ttsGeminiVoice: String = "Aoede",
-    val ttsToneStyle: String = "NATURAL"
+    val ttsToneStyle: String = "NATURAL",
+    // Speech-to-Text (STT) Preferences
+    val sttMode: SttMode = SttMode.AUTO_CASCADE,
+    val preferredSttProviderId: String = "",
+    val sherpaDownloadSource: SherpaDownloadSource = SherpaDownloadSource.AUTO_RACE,
+    val sherpaCustomUrl: String = "",
+    val sttLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO_ZH_EN
 )
 
 class PreferencesStore(private val context: Context) {
@@ -63,6 +72,12 @@ class PreferencesStore(private val context: Context) {
     private val keyTtsApiKeyHint = stringPreferencesKey("tts_api_key_hint")
     private val keyTtsGeminiVoice = stringPreferencesKey("tts_gemini_voice")
     private val keyTtsToneStyle = stringPreferencesKey("tts_tone_style")
+
+    private val keySttMode = stringPreferencesKey("stt_mode")
+    private val keyPreferredSttProviderId = stringPreferencesKey("preferred_stt_provider_id")
+    private val keySherpaSource = stringPreferencesKey("sherpa_download_source")
+    private val keySherpaCustomUrl = stringPreferencesKey("sherpa_custom_url")
+    private val keySttLanguageMode = stringPreferencesKey("stt_language_mode")
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
         AppPreferences(
@@ -90,7 +105,18 @@ class PreferencesStore(private val context: Context) {
             ttsApiVoice = prefs[keyTtsApiVoice] ?: "FunAudioLLM/CosyVoice2-0.5B:anna",
             ttsApiKeyHint = prefs[keyTtsApiKeyHint].orEmpty(),
             ttsGeminiVoice = prefs[keyTtsGeminiVoice] ?: "Aoede",
-            ttsToneStyle = prefs[keyTtsToneStyle] ?: "NATURAL"
+            ttsToneStyle = prefs[keyTtsToneStyle] ?: "NATURAL",
+            sttMode = runCatching {
+                SttMode.valueOf(prefs[keySttMode] ?: SttMode.AUTO_CASCADE.name)
+            }.getOrDefault(SttMode.AUTO_CASCADE),
+            preferredSttProviderId = prefs[keyPreferredSttProviderId].orEmpty(),
+            sherpaDownloadSource = runCatching {
+                SherpaDownloadSource.valueOf(prefs[keySherpaSource] ?: SherpaDownloadSource.AUTO_RACE.name)
+            }.getOrDefault(SherpaDownloadSource.AUTO_RACE),
+            sherpaCustomUrl = prefs[keySherpaCustomUrl].orEmpty(),
+            sttLanguageMode = runCatching {
+                VoiceLanguageMode.valueOf(prefs[keySttLanguageMode] ?: VoiceLanguageMode.AUTO_ZH_EN.name)
+            }.getOrDefault(VoiceLanguageMode.AUTO_ZH_EN)
         )
     }
 
@@ -170,5 +196,24 @@ class PreferencesStore(private val context: Context) {
                 it[keyTtsApiKeyHint] = keyHint
             }
         }
+    }
+
+    suspend fun setSttMode(mode: SttMode) {
+        context.dataStore.edit { it[keySttMode] = mode.name }
+    }
+
+    suspend fun setPreferredSttProviderId(providerId: String) {
+        context.dataStore.edit { it[keyPreferredSttProviderId] = providerId }
+    }
+
+    suspend fun setSherpaDownloadConfig(source: SherpaDownloadSource, customUrl: String) {
+        context.dataStore.edit {
+            it[keySherpaSource] = source.name
+            it[keySherpaCustomUrl] = customUrl.trim()
+        }
+    }
+
+    suspend fun setSttLanguageMode(mode: VoiceLanguageMode) {
+        context.dataStore.edit { it[keySttLanguageMode] = mode.name }
     }
 }

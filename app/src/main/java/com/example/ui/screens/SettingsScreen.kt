@@ -67,6 +67,13 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.local.AppPreferences
+import com.example.speech.GeminiSttCandidate
+import com.example.speech.SherpaDownloadSource
+import com.example.speech.SherpaModelUiState
+import com.example.speech.SttMode
+import com.example.speech.SttQuotaTracker
+import com.example.speech.SttRuntimeStatus
+import com.example.speech.VoiceLanguageMode
 import com.example.tts.GeminiTtsVoices
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsPresets
@@ -103,6 +110,19 @@ fun SettingsScreen(
     onReuseSiliconFlowForTts: () -> Unit,
     onPreviewVoice: () -> Unit,
     onStopVoice: () -> Unit,
+    sherpaState: SherpaModelUiState,
+    sttRuntimeStatus: SttRuntimeStatus,
+    sttCandidates: List<GeminiSttCandidate>,
+    sttQuotaTracker: SttQuotaTracker,
+    onSttModeChange: (SttMode) -> Unit,
+    onSttLanguageChange: (VoiceLanguageMode) -> Unit,
+    onPreferredSttProviderChange: (String) -> Unit,
+    onResetSttQuotas: () -> Unit,
+    onSherpaDownloadConfigChange: (SherpaDownloadSource, String) -> Unit,
+    onDownloadOrUpdateSherpa: () -> Unit,
+    onCheckSherpaUpdate: () -> Unit,
+    onCancelSherpaDownload: () -> Unit,
+    onDeleteSherpaModel: () -> Unit,
     onClearAllHistory: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -587,6 +607,26 @@ fun SettingsScreen(
                         }
                     }
                 }
+            }
+
+            // Speech-to-Text (STT) & Local Sherpa-ONNX Card
+            item {
+                SttSettingsCard(
+                    preferences = preferences,
+                    sherpaState = sherpaState,
+                    sttRuntimeStatus = sttRuntimeStatus,
+                    sttCandidates = sttCandidates,
+                    quotaTracker = sttQuotaTracker,
+                    onSttModeChange = onSttModeChange,
+                    onSttLanguageChange = onSttLanguageChange,
+                    onPreferredSttProviderChange = onPreferredSttProviderChange,
+                    onResetSttQuotas = onResetSttQuotas,
+                    onSherpaDownloadConfigChange = onSherpaDownloadConfigChange,
+                    onDownloadOrUpdateSherpa = onDownloadOrUpdateSherpa,
+                    onCheckSherpaUpdate = onCheckSherpaUpdate,
+                    onCancelSherpaDownload = onCancelSherpaDownload,
+                    onDeleteSherpaModel = onDeleteSherpaModel
+                )
             }
 
             item {

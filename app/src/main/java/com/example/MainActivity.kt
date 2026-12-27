@@ -24,6 +24,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.AppScreen
 import com.example.ui.OmniChatViewModel
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.LiveCallOverlay
 import com.example.ui.screens.ProvidersScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VideoStudioScreen
@@ -44,6 +45,9 @@ class MainActivity : ComponentActivity() {
 fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
+    val sherpaState by viewModel.sherpaState.collectAsStateWithLifecycle()
+    val sttRuntimeStatus by viewModel.sttRuntimeStatus.collectAsStateWithLifecycle()
+    val liveCallState by viewModel.liveCallState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(state.toastMessage) {
@@ -91,6 +95,10 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onConfirmCleanupDeleteAll = { viewModel.confirmCleanupPlan(forceDeleteAllFiles = true) },
                         onDismissCleanup = viewModel::dismissCleanupPlan,
                         onResolvePendingWeather = viewModel::resolvePendingWeatherAfterPermission,
+                        sttCoordinator = viewModel.sttCoordinator,
+                        onSttModeChange = viewModel::updateSttMode,
+                        onSttLanguageChange = viewModel::updateSttLanguageMode,
+                        onStartLiveCall = viewModel::startLiveCall,
                         onShowToast = viewModel::showToast
                     )
 
@@ -152,9 +160,42 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onReuseSiliconFlowForTts = viewModel::reuseSiliconFlowForTts,
                         onPreviewVoice = { viewModel.previewVoice() },
                         onStopVoice = viewModel::stopSpeaking,
+                        sherpaState = sherpaState,
+                        sttRuntimeStatus = sttRuntimeStatus,
+                        sttCandidates = viewModel.geminiSttCandidates(
+                            providers = state.providers,
+                            activeProviderId = state.activeProvider?.id,
+                            preferredProviderId = state.preferences.preferredSttProviderId
+                        ),
+                        sttQuotaTracker = viewModel.sttCoordinator.quotaTracker,
+                        onSttModeChange = viewModel::updateSttMode,
+                        onSttLanguageChange = viewModel::updateSttLanguageMode,
+                        onPreferredSttProviderChange = viewModel::updatePreferredSttProvider,
+                        onResetSttQuotas = viewModel::resetSttQuotas,
+                        onSherpaDownloadConfigChange = viewModel::updateSherpaDownloadConfig,
+                        onDownloadOrUpdateSherpa = viewModel::downloadOrUpdateSherpaModel,
+                        onCheckSherpaUpdate = viewModel::checkSherpaModelUpdate,
+                        onCancelSherpaDownload = viewModel::cancelSherpaDownload,
+                        onDeleteSherpaModel = viewModel::deleteSherpaModel,
                         onClearAllHistory = viewModel::clearAllHistory
                     )
                 }
+            }
+
+            if (liveCallState.isActive) {
+                LiveCallOverlay(
+                    state = liveCallState,
+                    onEndCall = viewModel.liveCallController::endCall,
+                    onSwitchMode = viewModel.liveCallController::switchMode,
+                    onToggleMute = viewModel.liveCallController::toggleMute,
+                    onToggleCameraFacing = viewModel.liveCallController::toggleCameraFacing,
+                    onToggleAutoVision = viewModel.liveCallController::toggleAutoVisionScan,
+                    onToggleFreeze = viewModel.liveCallController::toggleFrameFreeze,
+                    onManualIdentify = viewModel.liveCallController::triggerManualVisionIdentify,
+                    onInterruptSpeaking = viewModel.liveCallController::interruptSpeaking,
+                    onFrameCaptured = viewModel.liveCallController::updateLatestCameraFrame,
+                    onDismissError = viewModel.liveCallController::clearErrorNotice
+                )
             }
 
             SnackbarHost(

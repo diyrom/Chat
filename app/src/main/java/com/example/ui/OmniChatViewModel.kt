@@ -38,6 +38,17 @@ import com.example.routing.RecheckInterval
 import com.example.routing.RouteCandidate
 import com.example.routing.RouteTaskType
 import com.example.data.model.ApiProtocol
+import com.example.call.LiveCallController
+import com.example.call.LiveCallMode
+import com.example.call.LiveCallUiState
+import com.example.speech.GeminiSttCandidate
+import com.example.speech.GeminiSttResolver
+import com.example.speech.SherpaDownloadSource
+import com.example.speech.SherpaModelUiState
+import com.example.speech.SttEngineCoordinator
+import com.example.speech.SttMode
+import com.example.speech.SttRuntimeStatus
+import com.example.speech.VoiceLanguageMode
 import com.example.tts.GeminiTtsCandidate
 import com.example.tts.GeminiTtsResolver
 import com.example.tts.TtsEngineType
@@ -61,6 +72,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import java.io.File
 import java.util.UUID
 
 enum class AppScreen {
@@ -124,8 +137,32 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     )
     val ttsState: StateFlow<TtsUiState> = ttsManager.state
 
+    val sttCoordinator = SttEngineCoordinator(application)
+    val sherpaState: StateFlow<SherpaModelUiState> = sttCoordinator.sherpaManager.state
+    val sttRuntimeStatus: StateFlow<SttRuntimeStatus> = sttCoordinator.status
+
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    val liveCallController = LiveCallController(
+        context = application,
+        sttCoordinator = sttCoordinator,
+        providersProvider = { _uiState.value.providers },
+        activeProviderIdProvider = { _uiState.value.activeProvider?.id },
+        sttModeProvider = { _uiState.value.preferences.sttMode },
+        preferredSttProviderIdProvider = { _uiState.value.preferences.preferredSttProviderId },
+        languageModeProvider = { _uiState.value.preferences.sttLanguageMode },
+        onSendTurnToAi = { prompt, imageFile, isAutoScan ->
+            sendLiveCallTurn(prompt, imageFile, isAutoScan)
+        },
+        onSpeakReply = { turnId, text -> speakMessage(turnId, text) },
+        onStopSpeaking = { ttsManager.stop() },
+        isTtsBusyProvider = {
+            val t = ttsManager.state.value
+            t.isSpeaking || t.isSynthesizing
+        }
+    )
+    val liveCallState: StateFlow<LiveCallUiState> = liveCallController.state
 
     private var messagesJob: Job? = null
     private var streamingJob: Job? = null
@@ -197,6 +234,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.videoTasksFlow.collectLatest { list ->
                 _uiState.update { it.copy(videoTasks = list) }
+            }
+        }
+        viewModelScope.launch {
+            var wasBusy = false
+            ttsManager.state.collectLatest { ts ->
+                val isBusy = ts.isSpeaking || ts.isSynthesizing
+                if (wasBusy && !isBusy) {
+                    liveCallController.notifyTtsPlaybackFinished()
+                }
+                wasBusy = isBusy
             }
         }
     }
@@ -1729,6 +1776,217 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // Speech-to-Text (STT) & Local Sherpa-ONNX Controls
+    fun geminiSttCandidates(
+        providers: List<ProviderConfig> = _uiState.value.providers,
+        activeProviderId: String? = _uiState.value.activeProvider?.id,
+        preferredProviderId: String? = _uiState.value.preferences.preferredSttProviderId
+    ): List<GeminiSttCandidate> {
+        return GeminiSttResolver.rankCandidates(
+            providers = providers,
+            activeProviderId = activeProviderId,
+            preferredProviderId = preferredProviderId,
+            quotaTracker = sttCoordinator.quotaTracker
+        )
+    }
+
+    fun updateSttMode(mode: SttMode) {
+        viewModelScope.launch { repository.preferencesStore.setSttMode(mode) }
+    }
+
+    fun updateSttLanguageMode(mode: VoiceLanguageMode) {
+        viewModelScope.launch { repository.preferencesStore.setSttLanguageMode(mode) }
+    }
+
+    fun updatePreferredSttProvider(providerId: String) {
+        viewModelScope.launch { repository.preferencesStore.setPreferredSttProviderId(providerId) }
+    }
+
+    fun resetSttQuotas() {
+        sttCoordinator.resetQuotas()
+        showToast("已重置所有 Gemini 代理的语音额度冷却状态")
+    }
+
+    fun updateSherpaDownloadConfig(source: SherpaDownloadSource, customUrl: String) {
+        viewModelScope.launch { repository.preferencesStore.setSherpaDownloadConfig(source, customUrl) }
+    }
+
+    fun downloadOrUpdateSherpaModel() {
+        val prefs = _uiState.value.preferences
+        sttCoordinator.sherpaManager.downloadOrUpdateModel(
+            source = prefs.sherpaDownloadSource,
+            customUrl = prefs.sherpaCustomUrl
+        ) { ok, msg ->
+            showToast(msg)
+            if (ok) refreshStorageSummary()
+        }
+    }
+
+    fun checkSherpaModelUpdate() {
+        val prefs = _uiState.value.preferences
+        sttCoordinator.sherpaManager.checkForUpdate(prefs.sherpaDownloadSource, prefs.sherpaCustomUrl)
+    }
+
+    fun cancelSherpaDownload() {
+        sttCoordinator.sherpaManager.cancelDownload()
+    }
+
+    fun deleteSherpaModel() {
+        sttCoordinator.sherpaManager.deleteModel()
+        refreshStorageSummary()
+        showToast("已清除本地开源 Sherpa-ONNX 离线包")
+    }
+
+    // Live Voice & Video Call Actions
+    fun startLiveCall(mode: LiveCallMode) {
+        val (provider, model) = resolveCallProviderAndModel(needsVision = mode == LiveCallMode.VIDEO_CALL)
+        if (provider == null || model.isBlank()) {
+            showToast("请先在「接口管理」配置一个可用对话或 Gemini 接口")
+            return
+        }
+        stopStreaming()
+        ttsManager.stop()
+        liveCallController.startCall(mode, "${provider.name} · $model")
+    }
+
+    private fun resolveCallProviderAndModel(needsVision: Boolean): Pair<ProviderConfig?, String> {
+        val state = _uiState.value
+        val active = state.activeProvider
+        val activeModel = state.activeModel.ifBlank { active?.defaultModel.orEmpty() }
+        if (!needsVision) {
+            return active to activeModel
+        }
+        if (active != null && AutoModelRouter.isVisionCapable(activeModel)) {
+            return active to activeModel
+        }
+        // Automatically locate a vision-capable model (e.g. Gemini Flash) across configured providers
+        val visionStt = geminiSttCandidates().firstOrNull()
+        if (visionStt != null) {
+            val p = state.providers.firstOrNull { it.id == visionStt.providerId }
+            if (p != null) {
+                val m = (listOf(p.defaultModel) + p.availableModels)
+                    .firstOrNull { AutoModelRouter.isVisionCapable(it) }
+                    ?: visionStt.sttModel
+                return p to m
+            }
+        }
+        val anyVisionProvider = state.providers.firstOrNull { p ->
+            p.hasKeyOrLocal && (listOf(p.defaultModel) + p.availableModels).any { AutoModelRouter.isVisionCapable(it) }
+        }
+        val anyVisionModel = anyVisionProvider?.let { p ->
+            (listOf(p.defaultModel) + p.availableModels).firstOrNull { AutoModelRouter.isVisionCapable(it) }
+        }.orEmpty()
+        return (anyVisionProvider ?: active) to anyVisionModel.ifBlank { activeModel }
+    }
+
+    private suspend fun sendLiveCallTurn(
+        userPrompt: String,
+        imageFile: File?,
+        isAutoScan: Boolean
+    ): Pair<String, String> {
+        val (provider, model) = resolveCallProviderAndModel(needsVision = imageFile != null)
+        if (provider == null || model.isBlank()) {
+            return "请先在接口管理中配置一个支持对话或视觉的模型接口。" to ""
+        }
+
+        val convId = ensureConversation(
+            titleHint = if (imageFile != null) "实时视频识别通话" else "实时语音通话",
+            providerId = provider.id,
+            modelName = model
+        )
+        val now = System.currentTimeMillis()
+        val displayUserText = if (isAutoScan) "【自动镜头识别】请识别当前画面并给出解答" else userPrompt
+        val userEntity = MessageEntity(
+            id = UUID.randomUUID().toString(),
+            conversationId = convId,
+            role = "user",
+            content = displayUserText,
+            timestamp = now
+        )
+        if (!isAutoScan) {
+            repository.upsertMessage(userEntity)
+        }
+
+        val baseHistory = repository.getMessagesOnce(convId).takeLast(12)
+        val attachmentsJson = if (imageFile != null && imageFile.exists()) {
+            val att = ChatAttachment(
+                id = UUID.randomUUID().toString(),
+                name = "camera_frame.jpg",
+                mimeType = "image/jpeg",
+                type = AttachmentType.IMAGE,
+                sizeBytes = imageFile.length(),
+                localPath = imageFile.absolutePath
+            )
+            JSONArray().put(att.toJson()).toString()
+        } else "[]"
+
+        val callRequestMsg = MessageEntity(
+            id = userEntity.id,
+            conversationId = convId,
+            role = "user",
+            content = userPrompt,
+            attachmentsJson = attachmentsJson,
+            timestamp = now
+        )
+        val effectiveHistory = if (isAutoScan) {
+            listOf(callRequestMsg)
+        } else {
+            baseHistory.dropLastWhile { it.id == userEntity.id } + callRequestMsg
+        }
+
+        val prefs = repository.preferencesStore.preferencesFlow.first()
+        val callSystemPrompt = buildString {
+            append(prefs.globalSystemPrompt.trim())
+            append("\n\n当前处于实时语音/视频通话模式：")
+            append("请用自然、口语化、像真人打电话一样的简体中文直接回复，尽量控制在 2 到 4 句话内，不要输出 Markdown 标题、表格或冗余代码块。")
+            if (imageFile != null) {
+                append("如果附带了实时相机画面，请重点辨识图中的物种（植物/动物/昆虫）、物体或界面报错，给出明确名称/判断以及具体可执行的解决方案或养护/处理建议。")
+            }
+        }
+
+        val contentSb = StringBuilder()
+        var errMsg: String? = null
+        AiApiClient.streamChat(
+            provider = provider,
+            model = model,
+            history = effectiveHistory,
+            systemPrompt = callSystemPrompt,
+            streamEnabled = false,
+            fastFail = true
+        ).collect { ev ->
+            when (ev) {
+                is StreamEvent.Delta -> contentSb.append(ev.text)
+                is StreamEvent.Error -> errMsg = ev.message
+                else -> Unit
+            }
+        }
+
+        val (_, cleanReply) = splitThinkTags(contentSb.toString())
+        val finalReply = cleanReply.trim().ifBlank {
+            errMsg ?: "刚才没有收到模型回应，请再试一次。"
+        }
+
+        if (!isAutoScan || errMsg == null) {
+            if (isAutoScan) {
+                repository.upsertMessage(userEntity)
+            }
+            repository.upsertMessage(
+                MessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = convId,
+                    role = "assistant",
+                    content = finalReply,
+                    modelUsed = if (imageFile != null) "实时视频·$model" else "实时通话·$model",
+                    isError = errMsg != null && cleanReply.isBlank(),
+                    timestamp = System.currentTimeMillis()
+                )
+            )
+            repository.touchConversation(convId, provider.id, model)
+        }
+
+        return finalReply to "${provider.name} · $model"
+    }
+
     // Workspace & Storage Management
     fun refreshStorageSummary() {
         viewModelScope.launch {
@@ -1930,6 +2188,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        liveCallController.endCall()
+        sttCoordinator.sherpaManager.releaseRecognizer()
         ttsManager.release()
         super.onCleared()
     }
