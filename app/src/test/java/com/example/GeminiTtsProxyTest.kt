@@ -44,6 +44,16 @@ class GeminiTtsProxyTest {
             "https://relay-two.example.test/gateway/v1/audio/speech",
             TtsAudioUtils.buildOpenAiSpeechEndpoint(relayWithV1AndChat)
         )
+
+        val relayWithOpenAiSuffix = "https://relay-three.example.test/r/abc/v1beta/openai/"
+        assertEquals(
+            "https://relay-three.example.test/r/abc",
+            TtsAudioUtils.extractProxyRoot(relayWithOpenAiSuffix)
+        )
+        assertEquals(
+            "https://relay-three.example.test/r/abc/v1beta/models/gemini-2.5-flash-preview-tts:generateContent",
+            TtsAudioUtils.buildGeminiTtsEndpoint(relayWithOpenAiSuffix, "gemini-2.5-flash-preview-tts")
+        )
     }
 
     @Test

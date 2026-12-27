@@ -284,6 +284,35 @@ fun SettingsScreen(
                                         modifier = Modifier.padding(12.dp)
                                     )
                                 }
+                                if (ttsState.lastDiagnostic.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "最近一次代理诊断：${ttsState.lastDiagnostic}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                            Text(
+                                                text = "原因说明：即使远程已填 Gemini API/Key，若中转服务仅按 OpenAI 文字协议转发 /v1/chat/completions（未透传原生 /v1beta/...:generateContent 或未放行 tts 模型），云端语音也会返回失败。可开启代理原生 /v1beta 透传，或让语音单独切到「开源神经语音」（如国内直连的硅基流动 CosyVoice2）。",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            OutlinedButton(
+                                                onClick = { onTtsEngineChange(TtsEngineType.OPENAI_COMPATIBLE) },
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text("语音单独改用「开源神经语音」(不影响聊天接口)")
+                                            }
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = "选择真人音色",
                                     style = MaterialTheme.typography.labelMedium,

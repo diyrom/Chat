@@ -211,6 +211,9 @@ object TtsAudioUtils {
             lower.endsWith("/models") -> clean.dropLast("/models".length).trimEnd('/')
             else -> clean
         }
+        if (clean.lowercase().endsWith("/openai")) {
+            clean = clean.dropLast("/openai".length).trimEnd('/')
+        }
         val after = clean.lowercase()
         clean = when {
             after.endsWith("/v1beta") -> clean.dropLast("/v1beta".length).trimEnd('/')
