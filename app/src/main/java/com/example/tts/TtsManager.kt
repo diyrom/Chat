@@ -699,9 +699,10 @@ class TtsManager(
                     }
                     val bytes = resp.body?.bytes() ?: return@use ChannelAttemptResult(null, "Speech接口空字节") to resp.code
                     if (bytes.size <= 256) return@use ChannelAttemptResult(null, "Speech音频过短") to resp.code
+                    val (outBytes, ext) = TtsAudioUtils.normalizeAudioBytes(bytes, ct)
                     val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
-                    val outFile = File(cacheDir, "gemini_bridge_tts_${messageId.take(8)}_${System.currentTimeMillis()}.mp3")
-                    FileOutputStream(outFile).use { it.write(bytes) }
+                    val outFile = File(cacheDir, "gemini_bridge_tts_${messageId.take(8)}_${System.currentTimeMillis()}.$ext")
+                    FileOutputStream(outFile).use { it.write(outBytes) }
                     ChannelAttemptResult(outFile, "") to resp.code
                 }
             }.getOrElse { err ->
