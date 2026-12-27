@@ -155,6 +155,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.call.LiveCallMode
 import com.example.routing.ModelHealthRecord
+import com.example.speech.SttAudioUtils
 import com.example.speech.SttEngineCoordinator
 import com.example.speech.SttMode
 import com.example.speech.VoiceInputController
@@ -258,7 +259,7 @@ fun ChatScreen(
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            val best = matches?.firstOrNull().orEmpty()
+            val best = SttAudioUtils.cleanTranscript(matches?.firstOrNull().orEmpty())
             if (best.isNotBlank()) {
                 sttCoordinator.recordSystemSpeechSuccess()
                 appendRecognizedText(best)

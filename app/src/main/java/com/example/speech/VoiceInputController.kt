@@ -407,7 +407,8 @@ class VoiceInputController(
         }
         override fun onResults(results: Bundle?) {
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val best = matches?.firstOrNull()?.trim().orEmpty()
+            val rawBest = matches?.firstOrNull().orEmpty()
+            val best = SttAudioUtils.cleanTranscript(rawBest)
             _state.update {
                 it.copy(
                     isListening = false,
