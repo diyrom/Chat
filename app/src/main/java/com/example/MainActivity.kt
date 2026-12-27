@@ -164,6 +164,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onReuseActiveKeyForTts = viewModel::reuseActiveProviderKeyForTts,
                         onReuseSiliconFlowForTts = viewModel::reuseSiliconFlowForTts,
                         onPreviewVoice = { viewModel.previewVoice() },
+                        onRetryVoiceAfterResetCooldown = viewModel::retryVoiceAfterResetCooldown,
                         onStopVoice = viewModel::stopSpeaking,
                         sherpaState = sherpaState,
                         sttRuntimeStatus = sttRuntimeStatus,

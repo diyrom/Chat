@@ -1568,6 +1568,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         speakMessage("preview_sample", sampleText)
     }
 
+    fun retryVoiceAfterResetCooldown() {
+        ttsManager.resetCooldowns()
+        previewVoice()
+    }
+
     private fun replyLocallyAsWanyang(prompt: String, reply: String, autoSpeak: Boolean) {
         viewModelScope.launch {
             val convId = ensureConversation(

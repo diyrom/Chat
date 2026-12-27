@@ -91,6 +91,24 @@ class TtsManager(
     private fun candidateCacheKey(candidate: GeminiTtsCandidate): String =
         "${candidate.providerId}|${candidate.baseUrl.trim()}"
 
+    fun resetCooldowns() {
+        cooldownByKey.clear()
+        stickyChannelByKey.clear()
+        _state.update { it.copy(lastDiagnostic = "") }
+    }
+
+    private fun isQuota429(diag: String): Boolean =
+        diag.contains("HTTP 429") || diag.contains("quota", true) || diag.contains("RESOURCE_EXHAUSTED", true)
+
+    private fun isDailyOrHardQuota(diag: String): Boolean {
+        val lower = diag.lowercase()
+        return lower.contains("per day") ||
+            lower.contains("daily") ||
+            lower.contains("limit: 0") ||
+            lower.contains("billing") ||
+            lower.contains("rpd")
+    }
+
     init {
         initAndroidTts()
     }
@@ -434,10 +452,11 @@ class TtsManager(
                             break
                         } else if (diag.isNotBlank()) {
                             val cooldownMs = when {
-                                diag.contains("HTTP 429") || diag.contains("quota", true) -> 10L * 60_000L
-                                diag.contains("Timeout", true) || diag.contains("InterruptedIO", true) || diag.contains("超时") -> 2L * 60_000L
-                                diag.contains("HTTP 404") || diag.contains("Invalid model", true) -> 5L * 60_000L
-                                else -> 60_000L
+                                isQuota429(diag) && isDailyOrHardQuota(diag) -> 5L * 60_000L
+                                isQuota429(diag) -> 45_000L // RPM rate limits reset within ~1 minute
+                                diag.contains("Timeout", true) || diag.contains("InterruptedIO", true) || diag.contains("超时") -> 90_000L
+                                diag.contains("HTTP 404") || diag.contains("Invalid model", true) -> 3L * 60_000L
+                                else -> 45_000L
                             }
                             cooldownByKey[candidateCacheKey(candidate)] = (System.currentTimeMillis() + cooldownMs) to diag
                         }
@@ -455,6 +474,11 @@ class TtsManager(
                     if (err is kotlinx.coroutines.CancellationException) return@fold
                     val diag = err.message.orEmpty().ifBlank { diagNotes.joinToString("；") }
                     _state.update { it.copy(lastDiagnostic = diag) }
+                    val noticeMsg = if (isQuota429(diag)) {
+                        "Gemini 语音模型触发免费额度限流 (429)，已秒切本机自然语音朗读"
+                    } else {
+                        "当前代理暂未返回语音（已切换本机自然语音，可在偏好设置查看原因）"
+                    }
                     fallbackToAndroidTts(
                         messageId = messageId,
                         rawText = rawText,
@@ -462,7 +486,7 @@ class TtsManager(
                         speechRate = speechRate,
                         pitch = pitch,
                         systemVoiceName = systemVoiceName,
-                        notice = "当前代理暂未返回语音（已切换本机自然语音，可在偏好设置查看原因）"
+                        notice = noticeMsg
                     )
                 }
             )
@@ -532,7 +556,7 @@ class TtsManager(
         val ttsModels = buildList {
             candidate.availableModels
                 .filter { it.contains("gemini", true) && it.contains("tts", true) }
-                .sortedByDescending { it }
+                .sortedWith(compareByDescending<String> { it.contains("flash", true) }.thenByDescending { it })
                 .forEach { add(it) }
             add(GeminiTtsVoices.DEFAULT_MODEL)
         }.distinct().take(2)
@@ -639,9 +663,11 @@ class TtsManager(
                     if (attempt.first.file != null) return attempt.first
                     lastReason = attempt.first.diagnostic
                     lastCode = attempt.second
-                    if (lastCode == 429 || lastCode == -1 || System.currentTimeMillis() >= deadlineMs) {
+                    if (lastCode == -1 || System.currentTimeMillis() >= deadlineMs) {
                         return ChannelAttemptResult(null, lastReason)
                     }
+                    // On 429, break out of auth/path loop for THIS model so the outer loop can try the next TTS model (separate quota bucket)
+                    if (lastCode == 429) break
                     if (lastCode != 401 && lastCode != 403) break
                 }
 
@@ -665,7 +691,7 @@ class TtsManager(
         val chatModels = buildList {
             candidate.availableModels
                 .filter { it.contains("gemini", true) && (it.contains("tts", true) || it.contains("audio", true)) }
-                .sortedByDescending { it }
+                .sortedWith(compareByDescending<String> { it.contains("flash", true) }.thenByDescending { it })
                 .forEach { add(it) }
             add(GeminiTtsVoices.DEFAULT_MODEL)
         }.distinct().take(2)
@@ -748,8 +774,12 @@ class TtsManager(
                 if (attempt.first.file != null) return attempt.first
                 lastReason = attempt.first.diagnostic
                 val code = attempt.second
-                if (code == 429 || code == -1 || System.currentTimeMillis() >= deadlineMs) {
+                if (code == -1 || System.currentTimeMillis() >= deadlineMs) {
                     return ChannelAttemptResult(null, lastReason)
+                }
+                // On 429, skip remaining variants of THIS model so we can try the next TTS model (separate quota bucket)
+                if (code == 429) {
+                    break
                 }
                 if (code == 404 || code == 401 || code == 403 ||
                     lastReason.contains("Invalid model", true) ||

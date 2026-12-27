@@ -107,6 +107,7 @@ fun SettingsScreen(
     onReuseActiveKeyForTts: () -> Unit,
     onReuseSiliconFlowForTts: () -> Unit,
     onPreviewVoice: () -> Unit,
+    onRetryVoiceAfterResetCooldown: () -> Unit,
     onStopVoice: () -> Unit,
     sherpaState: SherpaModelUiState,
     sttRuntimeStatus: SttRuntimeStatus,
@@ -324,15 +325,23 @@ fun SettingsScreen(
                                                     color = MaterialTheme.colorScheme.error
                                                 )
                                             }
+                                            val isQuotaError = ttsState.lastDiagnostic.contains("429") ||
+                                                ttsState.lastDiagnostic.contains("quota", ignoreCase = true)
                                             SelectionContainer {
                                                 Text(
-                                                    text = "原因说明：即使远程已填 Gemini API/Key，若中转服务仅按 OpenAI 文字协议转发 /v1/chat/completions（未透传原生 /v1beta/...:generateContent 或未放行 tts 模型），云端语音也会返回失败。可开启代理原生 /v1beta 透传，或让语音单独切到「开源神经语音」（如国内直连的硅基流动 CosyVoice2）。",
+                                                    text = if (isQuotaError) {
+                                                        "原因说明：这不是网络或代理故障！Google 对 preview-tts 语音模型的免费调用额度（RPM/RPD）与普通对话模型分开计算，额度用完后会报 HTTP 429，但对话仍可正常使用。App 已缩短冷却时间（约 45 秒自动恢复）并在失败时秒切本机语音；如需稳定不限流，可改用「开源神经语音」（如硅基流动 CosyVoice2）。"
+                                                    } else {
+                                                        "原因说明：若中转服务仅按 OpenAI 文字协议转发 /v1/chat/completions（未透传原生 /v1beta/...:generateContent 或未放行 tts 模型），云端语音会返回失败。可开启代理原生 /v1beta 透传，或切到「开源神经语音」/「本机系统语音」。"
+                                                    },
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
                                             Row(
-                                                modifier = Modifier.fillMaxWidth(),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 OutlinedButton(
@@ -348,13 +357,18 @@ fun SettingsScreen(
                                                         modifier = Modifier.size(16.dp)
                                                     )
                                                     Spacer(Modifier.width(4.dp))
-                                                    Text(if (diagCopied) "已复制" else "复制报错")
+                                                    Text(if (diagCopied) "已复制" else "复制报错", maxLines = 1)
                                                 }
                                                 OutlinedButton(
-                                                    onClick = { onTtsEngineChange(TtsEngineType.OPENAI_COMPATIBLE) },
-                                                    modifier = Modifier.weight(1f)
+                                                    onClick = onRetryVoiceAfterResetCooldown,
+                                                    modifier = Modifier.testTag("retry_tts_button")
                                                 ) {
-                                                    Text("改用开源神经语音")
+                                                    Text("立即重试", maxLines = 1)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { onTtsEngineChange(TtsEngineType.OPENAI_COMPATIBLE) }
+                                                ) {
+                                                    Text("改用开源语音", maxLines = 1)
                                                 }
                                             }
                                         }
