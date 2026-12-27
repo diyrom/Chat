@@ -397,13 +397,23 @@ class TtsManager(
     ): ChannelAttemptResult {
         val trace = mutableListOf<String>()
 
-        val nativeRes = tryNativeGeminiTts(messageId, naturalText, candidate, voiceName, toneStyle)
-        if (nativeRes.file != null) return nativeRes
-        if (nativeRes.diagnostic.isNotBlank()) trace.add(nativeRes.diagnostic)
+        if (candidate.protocol == com.example.data.model.ApiProtocol.OPENAI_COMPATIBLE) {
+            val oaiChatRes = tryOpenAiAudioChat(messageId, naturalText, candidate, voiceName, toneStyle)
+            if (oaiChatRes.file != null) return oaiChatRes
+            if (oaiChatRes.diagnostic.isNotBlank()) trace.add(oaiChatRes.diagnostic)
 
-        val oaiChatRes = tryOpenAiAudioChat(messageId, naturalText, candidate, voiceName, toneStyle)
-        if (oaiChatRes.file != null) return oaiChatRes
-        if (oaiChatRes.diagnostic.isNotBlank()) trace.add(oaiChatRes.diagnostic)
+            val nativeRes = tryNativeGeminiTts(messageId, naturalText, candidate, voiceName, toneStyle)
+            if (nativeRes.file != null) return nativeRes
+            if (nativeRes.diagnostic.isNotBlank()) trace.add(nativeRes.diagnostic)
+        } else {
+            val nativeRes = tryNativeGeminiTts(messageId, naturalText, candidate, voiceName, toneStyle)
+            if (nativeRes.file != null) return nativeRes
+            if (nativeRes.diagnostic.isNotBlank()) trace.add(nativeRes.diagnostic)
+
+            val oaiChatRes = tryOpenAiAudioChat(messageId, naturalText, candidate, voiceName, toneStyle)
+            if (oaiChatRes.file != null) return oaiChatRes
+            if (oaiChatRes.diagnostic.isNotBlank()) trace.add(oaiChatRes.diagnostic)
+        }
 
         val speechRes = tryOpenAiSpeechBridge(messageId, naturalText, candidate, voiceName, speechRate)
         if (speechRes.file != null) return speechRes
@@ -514,16 +524,7 @@ class TtsManager(
                             if (rawBytes.size <= 128) {
                                 return@use ChannelAttemptResult(null, "原生接口音频过短") to resp.code
                             }
-                            val isEncoded = mime.contains("wav", ignoreCase = true) ||
-                                mime.contains("mp3", ignoreCase = true) ||
-                                mime.contains("mpeg", ignoreCase = true)
-                            val outBytes = if (isEncoded) {
-                                rawBytes
-                            } else {
-                                val sampleRate = TtsAudioUtils.parseSampleRateFromMime(mime, 24000)
-                                TtsAudioUtils.pcmToWavBytes(rawBytes, sampleRate = sampleRate)
-                            }
-                            val ext = if (mime.contains("mp3", true) || mime.contains("mpeg", true)) "mp3" else "wav"
+                            val (outBytes, ext) = TtsAudioUtils.normalizeAudioBytes(rawBytes, mime)
                             val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
                             val outFile = File(cacheDir, "gemini_tts_${messageId.take(8)}_${System.currentTimeMillis()}.$ext")
                             FileOutputStream(outFile).use { it.write(outBytes) }
@@ -562,13 +563,16 @@ class TtsManager(
 
         val endpoint = UrlResolver.openAiChatUrl(candidate.baseUrl)
         val promptText = "${toneStyle.geminiInstruction}\n\n${naturalText.take(2800)}"
-        val resolvedVoice = voiceName.ifBlank { "Aoede" }
+        // Google's OpenAI-compatible audio endpoint strictly requires lowercase voice IDs:
+        // [zephyr, puck, charon, kore, fenrir, leda, orus, aoede]
+        val geminiLowerVoice = voiceName.trim().lowercase().ifBlank { "aoede" }
         var lastReason = ""
 
         val payloadVariants = listOf(
-            Triple(listOf("audio"), resolvedVoice, "wav"),
-            Triple(listOf("audio"), "alloy", "pcm16"),
-            Triple(listOf("text", "audio"), resolvedVoice, "wav")
+            Triple(listOf("audio"), geminiLowerVoice, "wav"),
+            Triple(listOf("audio"), geminiLowerVoice, "pcm16"),
+            Triple(listOf("text", "audio"), geminiLowerVoice, "wav"),
+            Triple(listOf("text", "audio"), geminiLowerVoice, "pcm16")
         )
 
         for (model in chatModels) {
@@ -622,15 +626,7 @@ class TtsManager(
                         if (rawBytes.size <= 128) {
                             return@use ChannelAttemptResult(null, "对话音频过短") to resp.code
                         }
-                        val isEncoded = mime.contains("wav", ignoreCase = true) ||
-                            mime.contains("mp3", ignoreCase = true) ||
-                            mime.contains("mpeg", ignoreCase = true)
-                        val outBytes = if (isEncoded && !mime.contains("L16", ignoreCase = true)) {
-                            rawBytes
-                        } else {
-                            TtsAudioUtils.pcmToWavBytes(rawBytes, sampleRate = 24000)
-                        }
-                        val ext = if (mime.contains("mpeg", true) || mime.contains("mp3", true)) "mp3" else "wav"
+                        val (outBytes, ext) = TtsAudioUtils.normalizeAudioBytes(rawBytes, mime)
                         val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
                         val outFile = File(cacheDir, "gemini_oai_tts_${messageId.take(8)}_${System.currentTimeMillis()}.$ext")
                         FileOutputStream(outFile).use { it.write(outBytes) }

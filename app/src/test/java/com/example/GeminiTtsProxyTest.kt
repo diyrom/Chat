@@ -104,6 +104,17 @@ class GeminiTtsProxyTest {
             "(Invalid value at 'audio.format' (wav))",
             TtsAudioUtils.extractErrorMessage(googleArrayErr)
         )
+
+        val pcmSample = ByteArray(64) { 3 }
+        val (wrappedWav, wavExt) = TtsAudioUtils.normalizeAudioBytes(pcmSample, "audio/wav")
+        assertEquals("wav", wavExt)
+        assertEquals(64 + 44, wrappedWav.size)
+        assertEquals("RIFF", String(wrappedWav, 0, 4, Charsets.US_ASCII))
+
+        // Already RIFF-wrapped WAV must not get double-wrapped
+        val (untouchedWav, untouchedExt) = TtsAudioUtils.normalizeAudioBytes(wrappedWav, "audio/wav")
+        assertEquals("wav", untouchedExt)
+        assertEquals(wrappedWav.size, untouchedWav.size)
     }
 
     @Test

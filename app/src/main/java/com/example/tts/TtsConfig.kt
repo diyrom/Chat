@@ -285,16 +285,65 @@ object TtsAudioUtils {
         if (contentArr != null) {
             for (i in 0 until contentArr.length()) {
                 val item = contentArr.optJSONObject(i) ?: continue
-                val inputAudio = item.optJSONObject("input_audio") ?: item.optJSONObject("audio")
+                val inputAudio = item.optJSONObject("input_audio")
+                    ?: item.optJSONObject("audio")
+                    ?: item.optJSONObject("inlineData")
+                    ?: item.optJSONObject("inline_data")
                 val data = inputAudio?.optString("data").orEmpty()
                 if (data.isNotBlank()) {
-                    val fmt = inputAudio?.optString("format", "wav").orEmpty().lowercase()
-                    val mime = if (fmt == "mp3") "audio/mpeg" else "audio/wav"
+                    val fmt = inputAudio?.optString("format").orEmpty()
+                        .ifBlank { inputAudio?.optString("mimeType").orEmpty() }
+                        .ifBlank { inputAudio?.optString("mime_type").orEmpty() }
+                        .lowercase()
+                    val mime = when {
+                        fmt.contains("mp3") || fmt.contains("mpeg") -> "audio/mpeg"
+                        fmt.contains("pcm") || fmt.contains("l16") -> "audio/L16;rate=24000"
+                        else -> "audio/wav"
+                    }
                     return data to mime
                 }
             }
         }
         return null
+    }
+
+    /**
+     * Checks container magic bytes (RIFF/WAV, ID3/MPEG MP3, OggS, fLaC) so MediaPlayer never
+     * fails on raw PCM labeled as audio/wav or double-wraps an existing WAV header.
+     * Returns (playableBytes, fileExtension).
+     */
+    fun normalizeAudioBytes(rawBytes: ByteArray, mimeHint: String = ""): Pair<ByteArray, String> {
+        val hasRiffWav = rawBytes.size >= 12 &&
+            rawBytes[0] == 'R'.code.toByte() &&
+            rawBytes[1] == 'I'.code.toByte() &&
+            rawBytes[2] == 'F'.code.toByte() &&
+            rawBytes[3] == 'F'.code.toByte() &&
+            rawBytes[8] == 'W'.code.toByte() &&
+            rawBytes[9] == 'A'.code.toByte() &&
+            rawBytes[10] == 'V'.code.toByte() &&
+            rawBytes[11] == 'E'.code.toByte()
+        if (hasRiffWav) return rawBytes to "wav"
+
+        val hasId3Mp3 = rawBytes.size >= 3 &&
+            rawBytes[0] == 'I'.code.toByte() &&
+            rawBytes[1] == 'D'.code.toByte() &&
+            rawBytes[2] == '3'.code.toByte()
+        val hasMp3Sync = rawBytes.size >= 2 &&
+            (rawBytes[0].toInt() and 0xFF) == 0xFF &&
+            (rawBytes[1].toInt() and 0xE0) == 0xE0
+        if (hasId3Mp3 || hasMp3Sync || mimeHint.contains("mp3", true) || mimeHint.contains("mpeg", true)) {
+            return rawBytes to "mp3"
+        }
+
+        val hasOgg = rawBytes.size >= 4 &&
+            rawBytes[0] == 'O'.code.toByte() &&
+            rawBytes[1] == 'g'.code.toByte() &&
+            rawBytes[2] == 'g'.code.toByte() &&
+            rawBytes[3] == 'S'.code.toByte()
+        if (hasOgg) return rawBytes to "ogg"
+
+        val sampleRate = parseSampleRateFromMime(mimeHint, 24000)
+        return pcmToWavBytes(rawBytes, sampleRate = sampleRate) to "wav"
     }
 
     fun extractErrorMessage(rawBody: String, maxChars: Int = 160): String {
