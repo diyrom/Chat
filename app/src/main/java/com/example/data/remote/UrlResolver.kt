@@ -10,34 +10,8 @@ object UrlResolver {
             trimmed.startsWith("http://", ignoreCase = true)
     }
 
-    fun isHuggingFaceUrl(baseUrl: String): Boolean {
-        val trimmed = baseUrl.trim()
-        if (trimmed.isEmpty()) return false
-        val host = runCatching { java.net.URI(trimmed).host?.lowercase().orEmpty() }.getOrDefault("")
-        return if (host.isNotEmpty()) {
-            host == "huggingface.co" || host.endsWith(".huggingface.co")
-        } else {
-            trimmed.lowercase().contains("huggingface.co")
-        }
-    }
-
-    fun normalizeOpenAiBaseUrl(baseUrl: String): String {
-        val clean = baseUrl.trim().trimEnd('/')
-        if (clean.isEmpty()) return clean
-        val uri = runCatching { java.net.URI(clean) }.getOrNull()
-        val host = uri?.host?.lowercase().orEmpty()
-        val path = uri?.path?.lowercase().orEmpty()
-        val isHfWeb = host == "huggingface.co" || host == "www.huggingface.co"
-        val isLegacyHfInference = host == "api-inference.huggingface.co"
-        val isHfRouterRoot = host == "router.huggingface.co" && (path.isEmpty() || path == "/")
-        if ((isHfWeb && !path.contains("/resolve/")) || isLegacyHfInference || isHfRouterRoot) {
-            return "https://router.huggingface.co/v1"
-        }
-        return clean
-    }
-
     fun openAiChatUrl(baseUrl: String): String {
-        val clean = normalizeOpenAiBaseUrl(baseUrl)
+        val clean = baseUrl.trim().trimEnd('/')
         return when {
             clean.endsWith("/chat/completions", ignoreCase = true) -> clean
             clean.endsWith("/v1", ignoreCase = true) ||
@@ -49,7 +23,7 @@ object UrlResolver {
     }
 
     fun openAiModelsUrl(baseUrl: String): String {
-        val clean = normalizeOpenAiBaseUrl(baseUrl)
+        val clean = baseUrl.trim().trimEnd('/')
         return when {
             clean.endsWith("/chat/completions", ignoreCase = true) ->
                 clean.removeSuffix("/chat/completions").trimEnd('/') + "/models"
