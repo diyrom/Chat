@@ -30,6 +30,8 @@ import com.example.data.remote.ConnectionTestResult
 import com.example.data.remote.StreamEvent
 import com.example.data.remote.VideoApiClient
 import com.example.data.repository.ChatRepository
+import com.example.routing.AppCommand
+import com.example.routing.AppControlAgent
 import com.example.routing.AutoModelRouter
 import com.example.routing.ModelHealthManager
 import com.example.routing.ModelHealthRecord
@@ -612,6 +614,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 proposeCleanupPlan(cleanupPlan)
                 return
             }
+            val appCommand = AppControlAgent.detectCommand(prompt)
+            if (appCommand != null) {
+                executeAppCommand(prompt, appCommand)
+                return
+            }
             if (WanyangIdentity.isIdentityQuestion(prompt)) {
                 replyLocallyAsWanyang(prompt, WanyangIdentity.buildReply(), autoSpeak = false)
                 return
@@ -1182,6 +1189,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                             AutoModelRouter.isAuthError(currentError) -> "鉴权401·已跳过该接口"
                             AutoModelRouter.isBillingError(currentError) -> "额度不足402·已跳过该接口"
                             timedOutBeforeFirstToken -> "超时已跳过"
+                            rec?.status() == ModelHealthStatus.DISABLED ->
+                                "已自动永久禁用"
                             rec?.status() == ModelHealthStatus.QUARANTINED ->
                                 "已入小黑屋${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
                             rec?.status() == ModelHealthStatus.COOLDOWN ->
@@ -1614,6 +1623,175 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             )
             if (autoSpeak || _uiState.value.preferences.ttsAutoRead) {
                 speakMessage(assistantId, reply)
+            }
+        }
+    }
+
+    private fun executeAppCommand(prompt: String, command: AppCommand) {
+        val state = _uiState.value
+        val providers = state.providers
+        val providerNames = providers.associate { it.id to it.name }
+
+        when (command) {
+            is AppCommand.DisableBelowVersion -> {
+                val matches = mutableListOf<Pair<String, String>>()
+                providers.forEach { p ->
+                    val allModels = (listOf(p.defaultModel) + p.availableModels)
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                    allModels.forEach { model ->
+                        val ver = AppControlAgent.extractModelVersion(model, command.family)
+                        if (ver != null && ver < command.maxVersionExclusive) {
+                            matches.add(p.id to model)
+                        }
+                    }
+                }
+                if (matches.isEmpty()) {
+                    replyLocallyAsWanyang(
+                        prompt,
+                        "已在当前已加载的模型中检查，没有找到版本低于 ${command.family} ${command.maxVersionExclusive} 的模型。你可以先在「接口管理」里重新拉取模型列表后再说一次。",
+                        autoSpeak = false
+                    )
+                    return
+                }
+                healthManager.disableModels(matches, "用户指令禁用（低于 ${command.family} ${command.maxVersionExclusive}）")
+                val disabledKeys = matches.map { ModelHealthManager.makeKey(it.first, it.second) }.toSet()
+                lastSuccessfulByConversation.entries.removeIf { (_, pair) ->
+                    ModelHealthManager.makeKey(pair.first, pair.second) in disabledKeys
+                }
+                val preview = matches.take(20).joinToString("\n") { (pid, m) ->
+                    "• ${providerNames[pid] ?: "接口"} · `$m`"
+                }
+                val extra = if (matches.size > 20) "\n… 等共 ${matches.size} 个模型" else ""
+                replyLocallyAsWanyang(
+                    prompt,
+                    "已永久禁用 **${matches.size}** 个低于 `${command.family} ${command.maxVersionExclusive}` 的模型（万阳路由与自动复检都会完全跳过它们）：\n\n$preview$extra\n\n以后想恢复，可在「模型健康与小黑屋」点击恢复，或直接跟我说「恢复 ${command.family}」。",
+                    autoSpeak = false
+                )
+            }
+            is AppCommand.DisableModelsByQuery -> {
+                val q = command.query.trim().lowercase()
+                val matches = mutableListOf<Pair<String, String>>()
+                providers.forEach { p ->
+                    val allModels = (listOf(p.defaultModel) + p.availableModels)
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                    allModels.forEach { model ->
+                        if (model.lowercase().contains(q)) {
+                            matches.add(p.id to model)
+                        }
+                    }
+                }
+                if (matches.isEmpty()) {
+                    replyLocallyAsWanyang(
+                        prompt,
+                        "当前已添加的接口模型里没找到包含「${command.query}」的模型。你可以输入更精确的模型名（例如 `gemini-2.0-flash`）。",
+                        autoSpeak = false
+                    )
+                    return
+                }
+                healthManager.disableModels(matches, "用户指令永久禁用")
+                val disabledKeys = matches.map { ModelHealthManager.makeKey(it.first, it.second) }.toSet()
+                lastSuccessfulByConversation.entries.removeIf { (_, pair) ->
+                    ModelHealthManager.makeKey(pair.first, pair.second) in disabledKeys
+                }
+                val preview = matches.take(20).joinToString("\n") { (pid, m) ->
+                    "• ${providerNames[pid] ?: "接口"} · `$m`"
+                }
+                replyLocallyAsWanyang(
+                    prompt,
+                    "已永久禁用 **${matches.size}** 个匹配「${command.query}」的模型：\n\n$preview\n\n以后不会再调用或自动复检这些模型，随时可说「恢复 ${command.query}」解除。",
+                    autoSpeak = false
+                )
+            }
+            is AppCommand.EnableModelsByQuery -> {
+                val q = command.query.trim().lowercase()
+                val targets = healthManager.records.value.values.filter {
+                    it.model.lowercase().contains(q)
+                }
+                if (targets.isEmpty()) {
+                    replyLocallyAsWanyang(prompt, "小黑屋或禁用列表里没有找到包含「${command.query}」的模型。", autoSpeak = false)
+                    return
+                }
+                targets.forEach { healthManager.releaseModel(it.key) }
+                val preview = targets.take(20).joinToString("\n") { "• `${it.model}`" }
+                replyLocallyAsWanyang(
+                    prompt,
+                    "已恢复启用 **${targets.size}** 个模型：\n\n$preview",
+                    autoSpeak = false
+                )
+            }
+            is AppCommand.EnableAllModels -> {
+                val count = healthManager.records.value.size
+                healthManager.releaseAll()
+                replyLocallyAsWanyang(
+                    prompt,
+                    if (count > 0) "已将小黑屋与禁用列表中的全部 **$count** 个模型恢复启用。" else "当前没有任何被冷冻或禁用的模型。",
+                    autoSpeak = false
+                )
+            }
+            is AppCommand.ShowDisabledModels -> {
+                val all = healthManager.records.value.values
+                if (all.isEmpty()) {
+                    replyLocallyAsWanyang(prompt, "当前所有模型都正常可用，没有被冷冻、关小黑屋或永久禁用的模型。", autoSpeak = false)
+                    return
+                }
+                val now = System.currentTimeMillis()
+                val disabled = all.filter { it.status(now) == ModelHealthStatus.DISABLED }
+                val others = all.filter { it.status(now) != ModelHealthStatus.DISABLED }
+                val msg = buildString {
+                    if (disabled.isNotEmpty()) {
+                        append("**已永久禁用（${disabled.size} 个）**\n")
+                        disabled.take(25).forEach {
+                            append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（${it.lastError}）\n")
+                        }
+                        if (disabled.size > 25) append("… 还有 ${disabled.size - 25} 个\n")
+                    }
+                    if (others.isNotEmpty()) {
+                        if (isNotEmpty()) append("\n")
+                        append("**冷冻 / 小黑屋（${others.size} 个）**\n")
+                        others.take(15).forEach {
+                            append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（失败 ${it.failureCount} 次）\n")
+                        }
+                    }
+                }.trim()
+                replyLocallyAsWanyang(prompt, msg, autoSpeak = false)
+            }
+            is AppCommand.SetAutoRoute -> {
+                toggleAutoRoute(command.enabled)
+                replyLocallyAsWanyang(prompt, "已为你${if (command.enabled) "开启" else "关闭"}「万阳智能路由」。", autoSpeak = false)
+            }
+            is AppCommand.SetStreaming -> {
+                updateStreamingEnabled(command.enabled)
+                replyLocallyAsWanyang(prompt, "已为你${if (command.enabled) "开启" else "关闭"}流式输出。", autoSpeak = false)
+            }
+            is AppCommand.SetShowReasoning -> {
+                updateShowReasoning(command.enabled)
+                replyLocallyAsWanyang(prompt, "已设置为${if (command.enabled) "显示" else "隐藏"}思考过程。", autoSpeak = false)
+            }
+            is AppCommand.SetTtsAutoRead -> {
+                updateTtsAutoRead(command.enabled)
+                replyLocallyAsWanyang(prompt, "已为你${if (command.enabled) "开启" else "关闭"}自动语音播报。", autoSpeak = false)
+            }
+            is AppCommand.SetTtsSkipCode -> {
+                updateTtsSkipCode(command.skip)
+                replyLocallyAsWanyang(prompt, "已设置为语音播报时${if (command.skip) "跳过" else "保留"}代码块。", autoSpeak = false)
+            }
+            is AppCommand.SetTheme -> {
+                updateThemeMode(command.mode)
+                val label = when (command.mode) {
+                    ThemeMode.DARK -> "深色模式"
+                    ThemeMode.LIGHT -> "浅色模式"
+                    ThemeMode.SYSTEM -> "跟随系统"
+                }
+                replyLocallyAsWanyang(prompt, "已切换为「$label」。", autoSpeak = false)
+            }
+            is AppCommand.SetRecheckHours -> {
+                updateRecheckHours(command.hours)
+                val label = RecheckInterval.fromHours(command.hours).label
+                replyLocallyAsWanyang(prompt, "已将小黑屋自动复检周期设为「$label」（已永久禁用的模型不会自动复检）。", autoSpeak = false)
             }
         }
     }

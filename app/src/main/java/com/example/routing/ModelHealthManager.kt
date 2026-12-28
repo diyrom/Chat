@@ -11,7 +11,8 @@ enum class ModelHealthStatus(val label: String) {
     HEALTHY("正常"),
     COOLDOWN("冷冻中"),
     QUARANTINED("小黑屋"),
-    DUE_RECHECK("待复检")
+    DUE_RECHECK("待复检"),
+    DISABLED("已永久禁用")
 }
 
 enum class RecheckInterval(val hours: Int, val label: String) {
@@ -39,9 +40,12 @@ data class ModelHealthRecord(
     val cooldownUntil: Long,
     val lastCooldownDurationMs: Long,
     val lastError: String,
-    val lastProbeAt: Long = 0L
+    val lastProbeAt: Long = 0L,
+    val firstFailureAt: Long = lastFailureAt,
+    val permanentlyDisabled: Boolean = false
 ) {
     fun status(nowMs: Long = System.currentTimeMillis()): ModelHealthStatus {
+        if (permanentlyDisabled) return ModelHealthStatus.DISABLED
         if (failureCount <= 0) return ModelHealthStatus.HEALTHY
         if (cooldownUntil <= nowMs) return ModelHealthStatus.DUE_RECHECK
         return if (failureCount >= ModelHealthManager.QUARANTINE_FAILURE_THRESHOLD ||
@@ -54,7 +58,7 @@ data class ModelHealthRecord(
     }
 
     fun remainingMs(nowMs: Long = System.currentTimeMillis()): Long =
-        (cooldownUntil - nowMs).coerceAtLeast(0L)
+        if (permanentlyDisabled) Long.MAX_VALUE else (cooldownUntil - nowMs).coerceAtLeast(0L)
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("key", key)
@@ -66,6 +70,8 @@ data class ModelHealthRecord(
         put("lastCooldownDurationMs", lastCooldownDurationMs)
         put("lastError", lastError)
         put("lastProbeAt", lastProbeAt)
+        put("firstFailureAt", firstFailureAt)
+        put("permanentlyDisabled", permanentlyDisabled)
     }
 
     companion object {
@@ -74,16 +80,19 @@ data class ModelHealthRecord(
             val model = obj.optString("model")
             if (providerId.isBlank() || model.isBlank()) return null
             val key = obj.optString("key").ifBlank { ModelHealthManager.makeKey(providerId, model) }
+            val lastFail = obj.optLong("lastFailureAt", 0L)
             return ModelHealthRecord(
                 key = key,
                 providerId = providerId,
                 model = model,
                 failureCount = obj.optInt("failureCount", 0),
-                lastFailureAt = obj.optLong("lastFailureAt", 0L),
+                lastFailureAt = lastFail,
                 cooldownUntil = obj.optLong("cooldownUntil", 0L),
                 lastCooldownDurationMs = obj.optLong("lastCooldownDurationMs", 0L),
                 lastError = obj.optString("lastError"),
-                lastProbeAt = obj.optLong("lastProbeAt", 0L)
+                lastProbeAt = obj.optLong("lastProbeAt", 0L),
+                firstFailureAt = obj.optLong("firstFailureAt", lastFail),
+                permanentlyDisabled = obj.optBoolean("permanentlyDisabled", false)
             )
         }
     }
@@ -95,14 +104,14 @@ interface HealthPersistence {
 }
 
 /**
- * Persistent escalating cooldown & quarantine ("小黑屋") circuit breaker.
+ * Persistent escalating cooldown, quarantine ("小黑屋"), and permanent disable circuit breaker.
  *
  * Ladder for standard failures (429 / 5xx / timeout / quota):
  *   1st: 5 min -> 2nd: 30 min -> 3rd: 2 h -> 4th: 1 day -> 5-6th: 7 days (小黑屋)
- *   -> 7-9th: 30 days -> 10+: 60 days
+ *   -> 7-9th: 30 days -> 10+ (or 5+ spanning 3+ days): permanently disabled
  *
  * Accelerated ladder for repeated 404 (model deleted / unavailable):
- *   1st: 30 min -> 2nd: 6 h -> 3rd: 7 days (小黑屋) -> 4th: 30 days -> 5+: 60 days
+ *   1st: 30 min -> 2nd: 6 h -> 3rd: 7 days (小黑屋) -> 4th: 30 days -> 5+ (or 3+ days): permanently disabled
  */
 class ModelHealthManager(
     private val persistence: HealthPersistence,
@@ -117,24 +126,98 @@ class ModelHealthManager(
         val key = makeKey(providerId, model)
         val now = clock()
         val prev = _records.value[key]
+        if (prev?.permanentlyDisabled == true) {
+            return prev
+        }
+        val firstFail = prev?.firstFailureAt?.takeIf { it > 0L } ?: now
         val nextFailures = (prev?.failureCount ?: 0) + 1
         val is404 = isNotFoundError(errorMessage)
-        val durationMs = computeCooldownDurationMs(nextFailures, is404)
+        val failingSpanMs = (now - firstFail).coerceAtLeast(0L)
+        val shouldAutoDisable = nextFailures >= AUTO_DISABLE_FAILURE_THRESHOLD ||
+            (nextFailures >= QUARANTINE_FAILURE_THRESHOLD && failingSpanMs >= AUTO_DISABLE_SPAN_MS)
+        val durationMs = if (shouldAutoDisable) Long.MAX_VALUE else computeCooldownDurationMs(nextFailures, is404)
+        val finalError = if (shouldAutoDisable) {
+            "${errorMessage.take(120)}（已自动永久禁用）"
+        } else {
+            errorMessage.take(160)
+        }
         val record = ModelHealthRecord(
             key = key,
             providerId = providerId,
             model = model,
             failureCount = nextFailures,
             lastFailureAt = now,
-            cooldownUntil = now + durationMs,
+            cooldownUntil = if (shouldAutoDisable) Long.MAX_VALUE else now + durationMs,
             lastCooldownDurationMs = durationMs,
-            lastError = errorMessage.take(160),
-            lastProbeAt = prev?.lastProbeAt ?: 0L
+            lastError = finalError,
+            lastProbeAt = prev?.lastProbeAt ?: 0L,
+            firstFailureAt = firstFail,
+            permanentlyDisabled = shouldAutoDisable
         )
         val updated = _records.value.toMutableMap().apply { put(key, record) }
         _records.value = updated
         persist(updated)
         return record
+    }
+
+    @Synchronized
+    fun disableModel(
+        providerId: String,
+        model: String,
+        reason: String = "用户指令永久禁用"
+    ): ModelHealthRecord {
+        val key = makeKey(providerId, model)
+        val now = clock()
+        val prev = _records.value[key]
+        val record = ModelHealthRecord(
+            key = key,
+            providerId = providerId,
+            model = model,
+            failureCount = prev?.failureCount ?: 0,
+            lastFailureAt = prev?.lastFailureAt ?: now,
+            cooldownUntil = Long.MAX_VALUE,
+            lastCooldownDurationMs = Long.MAX_VALUE,
+            lastError = reason.take(160),
+            lastProbeAt = prev?.lastProbeAt ?: 0L,
+            firstFailureAt = prev?.firstFailureAt?.takeIf { it > 0L } ?: now,
+            permanentlyDisabled = true
+        )
+        val updated = _records.value.toMutableMap().apply { put(key, record) }
+        _records.value = updated
+        persist(updated)
+        return record
+    }
+
+    @Synchronized
+    fun disableModels(
+        targets: List<Pair<String, String>>,
+        reason: String = "用户指令永久禁用"
+    ): Int {
+        if (targets.isEmpty()) return 0
+        val now = clock()
+        val updated = _records.value.toMutableMap()
+        var changed = 0
+        targets.distinctBy { makeKey(it.first, it.second) }.forEach { (providerId, model) ->
+            val key = makeKey(providerId, model)
+            val prev = updated[key]
+            if (prev?.permanentlyDisabled != true) changed++
+            updated[key] = ModelHealthRecord(
+                key = key,
+                providerId = providerId,
+                model = model,
+                failureCount = prev?.failureCount ?: 0,
+                lastFailureAt = prev?.lastFailureAt ?: now,
+                cooldownUntil = Long.MAX_VALUE,
+                lastCooldownDurationMs = Long.MAX_VALUE,
+                lastError = reason.take(160),
+                lastProbeAt = prev?.lastProbeAt ?: 0L,
+                firstFailureAt = prev?.firstFailureAt?.takeIf { it > 0L } ?: now,
+                permanentlyDisabled = true
+            )
+        }
+        _records.value = updated
+        persist(updated)
+        return changed
     }
 
     @Synchronized
@@ -185,7 +268,7 @@ class ModelHealthManager(
 
     /**
      * Returns models whose cooldown timer has expired and should be automatically probed.
-     * Also includes long-quarantined models whose last probe was older than [recheckIntervalMs].
+     * Permanently disabled models are never auto-rechecked until the user restores them.
      */
     fun getModelsDueForRecheck(
         recheckIntervalMs: Long,
@@ -193,6 +276,7 @@ class ModelHealthManager(
         maxBatch: Int = 8
     ): List<ModelHealthRecord> {
         return _records.value.values
+            .filterNot { it.permanentlyDisabled }
             .filter { rec ->
                 val expired = rec.cooldownUntil <= nowMs
                 val periodicDue = recheckIntervalMs < Long.MAX_VALUE &&
@@ -228,10 +312,13 @@ class ModelHealthManager(
         const val MINUTE_MS = 60_000L
         const val HOUR_MS = 60 * MINUTE_MS
         const val DAY_MS = 24 * HOUR_MS
+        const val THREE_DAYS_MS = 3 * DAY_MS
         const val SEVEN_DAYS_MS = 7 * DAY_MS
         const val THIRTY_DAYS_MS = 30 * DAY_MS
         const val SIXTY_DAYS_MS = 60 * DAY_MS
         const val QUARANTINE_FAILURE_THRESHOLD = 5
+        const val AUTO_DISABLE_FAILURE_THRESHOLD = 10
+        const val AUTO_DISABLE_SPAN_MS = THREE_DAYS_MS
 
         fun makeKey(providerId: String, model: String): String = "$providerId::${model.trim()}"
 

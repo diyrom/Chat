@@ -322,8 +322,11 @@ object AutoModelRouter {
                 if (key in excludedKeys) return@forEach
                 val health = healthRecords[key]
                 val status = health?.status(nowMs) ?: ModelHealthStatus.HEALTHY
-                // Skip models currently frozen in cooldown or 小黑屋
-                if (status == ModelHealthStatus.COOLDOWN || status == ModelHealthStatus.QUARANTINED) {
+                // Skip models currently frozen in cooldown, 小黑屋, or permanently disabled
+                if (status == ModelHealthStatus.COOLDOWN ||
+                    status == ModelHealthStatus.QUARANTINED ||
+                    status == ModelHealthStatus.DISABLED
+                ) {
                     return@forEach
                 }
 

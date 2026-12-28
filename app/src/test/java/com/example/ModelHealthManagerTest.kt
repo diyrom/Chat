@@ -58,25 +58,26 @@ class ModelHealthManagerTest {
         assertEquals(ModelHealthManager.SEVEN_DAYS_MS, r5.lastCooldownDurationMs)
         assertEquals(ModelHealthStatus.QUARANTINED, r5.status(now))
 
-        // 6th -> 7 days, 7th -> 30 days, 10th -> 60 days
+        // 6th -> 7 days, 7th -> 30 days, 10th -> permanently DISABLED
         mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")
         val r7 = mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")!!
         assertEquals(ModelHealthManager.THIRTY_DAYS_MS, r7.lastCooldownDurationMs)
         mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")
         mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")
         val r10 = mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")!!
-        assertEquals(ModelHealthManager.SIXTY_DAYS_MS, r10.lastCooldownDurationMs)
+        assertTrue(r10.permanentlyDisabled)
+        assertEquals(ModelHealthStatus.DISABLED, r10.status(now))
 
         // Verify persistence reloads exact record
         val reloaded = ModelHealthManager(store, clock = { now })
         assertEquals(10, reloaded.getRecord("p1", "gpt-4o-mini")?.failureCount)
 
-        // Advance time past expiry -> DUE_RECHECK
-        now += ModelHealthManager.SIXTY_DAYS_MS + 1000L
-        assertEquals(ModelHealthStatus.DUE_RECHECK, reloaded.getRecord("p1", "gpt-4o-mini")?.status(now))
-        assertTrue(reloaded.getModelsDueForRecheck(ModelHealthManager.DAY_MS, now).isNotEmpty())
+        // Even after a year, DISABLED stays disabled and is skipped by auto-recheck
+        now += 365 * ModelHealthManager.DAY_MS
+        assertEquals(ModelHealthStatus.DISABLED, reloaded.getRecord("p1", "gpt-4o-mini")?.status(now))
+        assertTrue(reloaded.getModelsDueForRecheck(ModelHealthManager.DAY_MS, now).isEmpty())
 
-        // Success releases immediately
+        // Success or manual release restores immediately
         assertTrue(reloaded.recordSuccess("p1", "gpt-4o-mini"))
         assertNull(reloaded.getRecord("p1", "gpt-4o-mini"))
     }

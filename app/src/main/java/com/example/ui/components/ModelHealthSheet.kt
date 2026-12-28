@@ -76,7 +76,8 @@ fun ModelHealthSheet(
                     ModelHealthStatus.DUE_RECHECK -> 0
                     ModelHealthStatus.COOLDOWN -> 1
                     ModelHealthStatus.QUARANTINED -> 2
-                    ModelHealthStatus.HEALTHY -> 3
+                    ModelHealthStatus.DISABLED -> 3
+                    ModelHealthStatus.HEALTHY -> 4
                 }
             }.thenByDescending { it.failureCount }
         )
@@ -87,6 +88,9 @@ fun ModelHealthSheet(
     }
     val quarantinedCount = remember(sortedRecords, now) {
         sortedRecords.count { it.status(now) == ModelHealthStatus.QUARANTINED }
+    }
+    val disabledCount = remember(sortedRecords, now) {
+        sortedRecords.count { it.status(now) == ModelHealthStatus.DISABLED }
     }
     val dueCount = remember(sortedRecords, now) {
         sortedRecords.count { it.status(now) == ModelHealthStatus.DUE_RECHECK }
@@ -119,7 +123,7 @@ fun ModelHealthSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "失败次数越多冷冻越久（5分 → 30分 → 2时 → 1天 → 7天 → 30天 → 60天）",
+                        text = "失败自动升级冷冻；累计 10 次或连挂 3 天自动永久禁用（也可在对话直接指令禁用/恢复）",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -129,10 +133,11 @@ fun ModelHealthSheet(
             // Summary counters
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 HealthStatPill("冷冻中", cooldownCount, StatusAmber, Modifier.weight(1f))
                 HealthStatPill("小黑屋", quarantinedCount, MaterialTheme.colorScheme.error, Modifier.weight(1f))
+                HealthStatPill("已禁用", disabledCount, MaterialTheme.colorScheme.outline, Modifier.weight(1f))
                 HealthStatPill("待复检", dueCount, MaterialTheme.colorScheme.primary, Modifier.weight(1f))
             }
 
@@ -228,6 +233,7 @@ fun ModelHealthSheet(
                     items(sortedRecords, key = { it.key }) { record ->
                         val status = record.status(now)
                         val badgeColor = when (status) {
+                            ModelHealthStatus.DISABLED -> MaterialTheme.colorScheme.outline
                             ModelHealthStatus.QUARANTINED -> MaterialTheme.colorScheme.error
                             ModelHealthStatus.COOLDOWN -> StatusAmber
                             ModelHealthStatus.DUE_RECHECK -> MaterialTheme.colorScheme.primary
@@ -275,8 +281,11 @@ fun ModelHealthSheet(
                                             color = badgeColor.copy(alpha = 0.16f)
                                         ) {
                                             Text(
-                                                text = if (status == ModelHealthStatus.DUE_RECHECK) "待复检"
-                                                else "${status.label} · $remaining",
+                                                text = when (status) {
+                                                    ModelHealthStatus.DUE_RECHECK -> "待复检"
+                                                    ModelHealthStatus.DISABLED -> "永久禁用"
+                                                    else -> "${status.label} · $remaining"
+                                                },
                                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                                 color = badgeColor,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -284,7 +293,11 @@ fun ModelHealthSheet(
                                         }
                                     }
                                     Text(
-                                        text = "${providerNames[record.providerId] ?: "未知接口"} · 累计失败 ${record.failureCount} 次",
+                                        text = if (status == ModelHealthStatus.DISABLED && record.failureCount == 0) {
+                                            "${providerNames[record.providerId] ?: "未知接口"} · 手动禁用"
+                                        } else {
+                                            "${providerNames[record.providerId] ?: "未知接口"} · 累计失败 ${record.failureCount} 次"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
