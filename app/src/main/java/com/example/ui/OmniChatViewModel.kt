@@ -130,9 +130,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         preferencesStore = PreferencesStore(application)
     )
 
-    val ttsManager = TtsManager(
+    val ttsManager: TtsManager = TtsManager(
         context = application,
-        onError = { msg -> showToast(msg) },
+        onError = { msg ->
+            showToast(msg)
+            val ts = ttsManager.state.value
+            if (!ts.isSpeaking && !ts.isSynthesizing) {
+                liveCallController.notifyTtsPlaybackFinished()
+            }
+        },
         onNotice = { msg -> showToast(msg) }
     )
     val ttsState: StateFlow<TtsUiState> = ttsManager.state
@@ -175,6 +181,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private val lastSuccessfulByConversation = mutableMapOf<String, Pair<String, String>>()
     private var lastWorkingVoiceCallCandidate: Pair<String, String>? = null
     private var lastWorkingVideoCallCandidate: Pair<String, String>? = null
+    // Tracks failed provider::model pairs within an active live call session so it never rotates the same dead models
+    private val callSessionFailedKeys = mutableSetOf<String>()
     // Tracks providers whose API key returned 401 during this session (cleared when provider is edited/saved)
     private val authFailedProviderIds = mutableSetOf<String>()
     private val failedVideoProviderIds = mutableSetOf<String>()
@@ -399,6 +407,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             failedKeysByConversation.values.forEach { set ->
                 set.removeAll { it.startsWith("${saved.id}::") }
             }
+            callSessionFailedKeys.removeAll { it.startsWith("${saved.id}::") }
             _uiState.update {
                 if (saved.isActive) it.copy(activeProvider = saved, activeModel = saved.defaultModel)
                 else it
@@ -417,6 +426,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             failedKeysByConversation.values.forEach { set ->
                 set.removeAll { it.startsWith("${id}::") }
             }
+            callSessionFailedKeys.removeAll { it.startsWith("${id}::") }
             lastSuccessfulByConversation.entries.removeAll { it.value.first == id }
             showToast("已删除接口配置")
         }
@@ -432,12 +442,36 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     fun releaseHealthModel(key: String) {
         healthManager.releaseModel(key)
-        showToast("已将该模型释放出小黑屋")
+        callSessionFailedKeys.remove(key)
+        showToast("已恢复启用该模型")
     }
 
     fun releaseAllHealthModels() {
-        healthManager.releaseAll()
-        showToast("已释放全部冷冻与小黑屋模型")
+        healthManager.releaseAllCooldowns(keepManualDisabled = true)
+        callSessionFailedKeys.clear()
+        showToast("已释放全部冷冻与今日停用模型（手动禁用列表已保留）")
+    }
+
+    fun toggleManualModelDisabled(providerId: String, model: String, disabled: Boolean) {
+        val key = ModelHealthManager.makeKey(providerId, model)
+        if (disabled) {
+            healthManager.disableModel(providerId, model, "用户手动禁用")
+            callSessionFailedKeys.add(key)
+            lastSuccessfulByConversation.entries.removeIf { (_, pair) ->
+                ModelHealthManager.makeKey(pair.first, pair.second) == key
+            }
+            if (lastWorkingVoiceCallCandidate == (providerId to model)) {
+                lastWorkingVoiceCallCandidate = null
+            }
+            if (lastWorkingVideoCallCandidate == (providerId to model)) {
+                lastWorkingVideoCallCandidate = null
+            }
+            showToast("已手动禁用「$model」，智能路由将不再调用")
+        } else {
+            healthManager.releaseModel(key)
+            callSessionFailedKeys.remove(key)
+            showToast("已恢复启用「$model」")
+        }
     }
 
     fun recheckSingleHealthModel(record: ModelHealthRecord) {
@@ -1190,7 +1224,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                             AutoModelRouter.isBillingError(currentError) -> "额度不足402·已跳过该接口"
                             timedOutBeforeFirstToken -> "超时已跳过"
                             rec?.status() == ModelHealthStatus.DISABLED ->
-                                "已自动永久禁用"
+                                "手动禁用"
+                            rec?.status() == ModelHealthStatus.DAILY_PAUSED ->
+                                "今日停用·明日复测"
                             rec?.status() == ModelHealthStatus.QUARANTINED ->
                                 "已入小黑屋${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
                             rec?.status() == ModelHealthStatus.COOLDOWN ->
@@ -1743,7 +1779,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 val others = all.filter { it.status(now) != ModelHealthStatus.DISABLED }
                 val msg = buildString {
                     if (disabled.isNotEmpty()) {
-                        append("**已永久禁用（${disabled.size} 个）**\n")
+                        append("**手动禁用（${disabled.size} 个）**\n")
                         disabled.take(25).forEach {
                             append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（${it.lastError}）\n")
                         }
@@ -1751,9 +1787,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     }
                     if (others.isNotEmpty()) {
                         if (isNotEmpty()) append("\n")
-                        append("**冷冻 / 小黑屋（${others.size} 个）**\n")
+                        append("**冷冻 / 今日停用 / 待复测（${others.size} 个）**\n")
                         others.take(15).forEach {
-                            append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（失败 ${it.failureCount} 次）\n")
+                            append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（${it.status(now).label} · 今日 ${it.effectiveDailySlots(now)}/3 · 累计 ${it.failureCount} 次）\n")
                         }
                     }
                 }.trim()
@@ -2008,10 +2044,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     // Live Voice & Video Call Actions
     fun startLiveCall(mode: LiveCallMode) {
+        callSessionFailedKeys.clear()
         val candidates = resolveCallCandidates(needsVision = mode == LiveCallMode.VIDEO_CALL)
         val first = candidates.firstOrNull()
         if (first == null) {
-            showToast("请先在「接口管理」配置一个可用对话或 Gemini 接口")
+            showToast("当前可用${if (mode == LiveCallMode.VIDEO_CALL) "视觉" else "对话"}模型均在冷却、今日停用或被手动禁用，请在「模型健康与小黑屋」查看或补充接口")
             return
         }
         stopStreaming()
@@ -2032,30 +2069,18 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
 
         val taskType = if (needsVision) RouteTaskType.VISION else RouteTaskType.GENERAL_CHAT
-        var ranked = AutoModelRouter.rankCandidates(
+        val ranked = AutoModelRouter.rankCandidates(
             taskType = taskType,
             providers = state.providers,
             activeProviderId = active?.id,
             healthRecords = healthManager.records.value,
+            excludedKeys = callSessionFailedKeys,
             excludedProviderIds = authFailedProviderIds,
-            maxCount = 10,
+            maxCount = 24,
             preferredProviderId = preferredPair?.first,
             preferredModel = preferredPair?.second,
             stickinessBonus = 30
         )
-        if (ranked.isEmpty()) {
-            ranked = AutoModelRouter.rankCandidates(
-                taskType = taskType,
-                providers = state.providers,
-                activeProviderId = active?.id,
-                healthRecords = emptyMap(),
-                excludedProviderIds = emptySet(),
-                maxCount = 10,
-                preferredProviderId = preferredPair?.first,
-                preferredModel = preferredPair?.second,
-                stickinessBonus = 20
-            )
-        }
         if (needsVision) {
             val visionOnly = ranked.filter { AutoModelRouter.isVisionCapable(it.model) }
             if (visionOnly.isNotEmpty()) return visionOnly
@@ -2073,7 +2098,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         val candidates = resolveCallCandidates(needsVision = needsVision)
         val first = candidates.firstOrNull()
         if (first == null) {
-            return "请先在接口管理中配置一个支持对话或视觉的模型接口。" to ""
+            return "当前可用${if (needsVision) "视觉" else "对话"}模型均在冷却、今日停用或被手动禁用，请在「模型健康与小黑屋」查看或补充接口。" to ""
         }
 
         val convId = ensureConversation(
@@ -2204,9 +2229,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 errMsg = "模型返回空内容"
             }
 
+            val candidateKey = ModelHealthManager.makeKey(candidate.provider.id, candidate.model)
             val currentErr = errMsg
             if (currentErr == null && finalCandidateReply.isNotBlank()) {
                 healthManager.recordSuccess(candidate.provider.id, candidate.model)
+                callSessionFailedKeys.remove(candidateKey)
                 authFailedProviderIds.remove(candidate.provider.id)
                 if (needsVision) {
                     lastWorkingVideoCallCandidate = candidate.provider.id to candidate.model
@@ -2233,9 +2260,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 return finalCandidateReply to modelLabel
             }
 
-            // Record failure & advance to next model automatically
+            // Record failure & advance to next model automatically (never reuse inside this live call session)
             val failReason = currentErr ?: "无响应"
             lastError = failReason
+            callSessionFailedKeys.add(candidateKey)
             healthManager.recordFailure(candidate.provider.id, candidate.model, failReason)
             if (AutoModelRouter.isProviderWideError(failReason)) {
                 authFailedProviderIds.add(candidate.provider.id)

@@ -185,6 +185,7 @@ fun ChatScreen(
     onRecheckSingleHealth: (ModelHealthRecord) -> Unit,
     onReleaseSingleHealth: (String) -> Unit,
     onReleaseAllHealth: () -> Unit,
+    onToggleManualDisable: (providerId: String, model: String, disabled: Boolean) -> Unit = { _, _, _ -> },
     onComposerModeChange: (ComposerMode) -> Unit,
     onImportAttachment: (Uri, AttachmentType?) -> Unit,
     onAddPastedCode: (String, String, String) -> Unit,
@@ -605,9 +606,14 @@ fun ChatScreen(
                         lastVisible >= (listState.layoutInfo.totalItemsCount - 3).coerceAtLeast(0)
                     }
                 }
-                LaunchedEffect(state.messages.size, state.streamingText.length / 40) {
-                    if (state.messages.isNotEmpty() && (shouldAutoScroll || state.isStreaming)) {
-                        listState.animateScrollToItem(state.messages.lastIndex)
+                LaunchedEffect(state.messages.size) {
+                    if (state.messages.isNotEmpty() && shouldAutoScroll && !listState.isScrollInProgress) {
+                        listState.scrollToItem(state.messages.lastIndex)
+                    }
+                }
+                LaunchedEffect(state.streamingText.length / 80) {
+                    if (state.isStreaming && state.messages.isNotEmpty() && shouldAutoScroll && !listState.isScrollInProgress) {
+                        listState.scrollToItem(state.messages.lastIndex)
                     }
                 }
 
@@ -824,6 +830,7 @@ fun ChatScreen(
             onRecheckSingle = onRecheckSingleHealth,
             onReleaseSingle = onReleaseSingleHealth,
             onReleaseAll = onReleaseAllHealth,
+            onToggleManualDisable = onToggleManualDisable,
             onDismiss = { showHealthSheet = false }
         )
     }

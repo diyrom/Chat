@@ -353,6 +353,7 @@ class LiveCallController(
             var inSpeech = false
             var speechStartAt = 0L
             var lastVoiceAt = 0L
+            var voicedChunks = 0
 
             try {
                 recorder.startRecording()
@@ -366,6 +367,7 @@ class LiveCallController(
                         preRoll.clear()
                         speechChunks.clear()
                         inSpeech = false
+                        voicedChunks = 0
                         _state.update { it.copy(rmsDb = 0f) }
                         continue
                     }
@@ -378,10 +380,11 @@ class LiveCallController(
                     if (!inSpeech) {
                         if (preRoll.size >= 6) preRoll.removeFirst()
                         preRoll.addLast(chunk)
-                        if (rms >= 3.6f) {
+                        if (rms >= 5.2f) {
                             inSpeech = true
                             speechStartAt = now
                             lastVoiceAt = now
+                            voicedChunks = 1
                             speechChunks.clear()
                             speechChunks.addAll(preRoll)
                             preRoll.clear()
@@ -389,17 +392,25 @@ class LiveCallController(
                         }
                     } else {
                         speechChunks.add(chunk)
-                        if (rms >= 3.0f) {
+                        if (rms >= 4.2f) {
                             lastVoiceAt = now
+                            voicedChunks++
                         }
                         val silenceMs = now - lastVoiceAt
                         val durMs = now - speechStartAt
-                        if ((silenceMs >= 1150L && durMs >= 450L) || durMs >= 18_000L) {
-                            val captured = SttAudioUtils.combineChunks(speechChunks)
+                        if ((silenceMs >= 1100L && durMs >= 600L) || durMs >= 18_000L) {
+                            val totalVoicedMs = voicedChunks * 100L
+                            val hasEnoughSpeech = voicedChunks >= 3 && durMs >= 600L
+                            val captured = if (hasEnoughSpeech) SttAudioUtils.combineChunks(speechChunks) else ShortArray(0)
                             speechChunks.clear()
                             inSpeech = false
-                            withContext(Dispatchers.Main) {
-                                handleCapturedUtterance(captured)
+                            voicedChunks = 0
+                            if (hasEnoughSpeech && captured.isNotEmpty()) {
+                                withContext(Dispatchers.Main) {
+                                    handleCapturedUtterance(captured, totalVoicedMs)
+                                }
+                            } else {
+                                _state.update { it.copy(statusDetail = "继续聆听中…") }
                             }
                         }
                     }
@@ -427,7 +438,7 @@ class LiveCallController(
         audioRecord = null
     }
 
-    private fun handleCapturedUtterance(pcmShorts: ShortArray) {
+    private fun handleCapturedUtterance(pcmShorts: ShortArray, voicedMs: Long) {
         if (!_state.value.isActive) return
         _state.update {
             it.copy(
@@ -457,6 +468,17 @@ class LiveCallController(
                 }
                 is SttTranscribeResult.Success -> {
                     val userText = sttResult.text
+                    if (isLikelyNoiseHallucination(userText, voicedMs)) {
+                        _state.update {
+                            it.copy(
+                                phase = if (it.isMuted) LiveCallPhase.PAUSED else LiveCallPhase.LISTENING,
+                                rmsDb = 0f,
+                                statusDetail = "继续聆听中…"
+                            )
+                        }
+                        if (!_state.value.isMuted) startVadLoop()
+                        return@launch
+                    }
                     _state.update {
                         it.copy(
                             activeSttSource = sttResult.sourceLabel,
@@ -543,6 +565,31 @@ class LiveCallController(
                 src.copyTo(copy, overwrite = true)
                 copy
             }.getOrNull()
+        }
+    }
+
+    companion object {
+        private val NOISE_FILLER_TOKENS = setOf(
+            "啊", "是", "嘘", "嗯", "哦", "呃", "哎", "诶", "哈", "额",
+            "呼", "哼", "呀", "啦", "吧", "呢", "吗", "噢", "喔", "唉",
+            "嘶", "唔", "嘿", "喂", "咦", "阿", "啊哈", "啊啊", "嗯嗯",
+            "哦哦", "哈哈", "呵呵", "a", "ah", "eh", "oh", "uh", "um",
+            "er", "hm", "hmm", "sh", "shh", "ha"
+        )
+
+        /**
+         * Rejects common single-syllable breath/silence hallucinations emitted by ASR on quiet room noise.
+         */
+        fun isLikelyNoiseHallucination(text: String, voicedMs: Long): Boolean {
+            val cleaned = text.trim()
+                .replace(Regex("""[\s\p{P}\p{S}]+"""), "")
+                .lowercase()
+            if (cleaned.isEmpty()) return true
+            if (cleaned in NOISE_FILLER_TOKENS) return true
+            if (cleaned.length == 1 && cleaned[0].code in 0x4E00..0x9FFF && voicedMs < 900L) {
+                return true
+            }
+            return false
         }
     }
 }

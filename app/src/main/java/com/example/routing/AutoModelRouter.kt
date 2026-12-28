@@ -267,7 +267,10 @@ object AutoModelRouter {
         if (taskType == RouteTaskType.VIDEO_GEN) {
             return readyProviders
                 .filter { it.supportsVideo }
-                .filterNot { ModelHealthManager.makeKey(it.id, it.videoModel) in excludedKeys }
+                .filterNot { provider ->
+                    val key = ModelHealthManager.makeKey(provider.id, provider.videoModel)
+                    key in excludedKeys || healthRecords[key]?.status(nowMs) == ModelHealthStatus.DISABLED
+                }
                 .map { provider ->
                     val score = 100 + (if (provider.id == activeProviderId) 10 else 0)
                     RouteCandidate(
@@ -289,7 +292,7 @@ object AutoModelRouter {
                     .distinct()
                 allModels.filter { isImageGenModel(it) }.forEach { model ->
                     val key = ModelHealthManager.makeKey(provider.id, model)
-                    if (key in excludedKeys) return@forEach
+                    if (key in excludedKeys || healthRecords[key]?.status(nowMs) == ModelHealthStatus.DISABLED) return@forEach
                     val score = scoreImageModel(model) + (if (provider.id == activeProviderId) 5 else 0)
                     found.add(
                         RouteCandidate(
@@ -322,8 +325,9 @@ object AutoModelRouter {
                 if (key in excludedKeys) return@forEach
                 val health = healthRecords[key]
                 val status = health?.status(nowMs) ?: ModelHealthStatus.HEALTHY
-                // Skip models currently frozen in cooldown, 小黑屋, or permanently disabled
+                // Skip models currently frozen in cooldown, daily pause, 小黑屋, or manually disabled
                 if (status == ModelHealthStatus.COOLDOWN ||
+                    status == ModelHealthStatus.DAILY_PAUSED ||
                     status == ModelHealthStatus.QUARANTINED ||
                     status == ModelHealthStatus.DISABLED
                 ) {

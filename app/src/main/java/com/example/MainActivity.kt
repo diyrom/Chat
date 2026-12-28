@@ -85,6 +85,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onRecheckSingleHealth = viewModel::recheckSingleHealthModel,
                         onReleaseSingleHealth = viewModel::releaseHealthModel,
                         onReleaseAllHealth = viewModel::releaseAllHealthModels,
+                        onToggleManualDisable = viewModel::toggleManualModelDisabled,
                         onComposerModeChange = viewModel::setComposerMode,
                         onImportAttachment = viewModel::importAttachment,
                         onAddPastedCode = viewModel::addPastedCode,

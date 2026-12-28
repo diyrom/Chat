@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.call.LiveCallController
 import com.example.data.model.ApiProtocol
 import com.example.data.model.ProviderConfig
 import com.example.routing.AppCommand
@@ -19,6 +20,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.Calendar
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -32,29 +34,51 @@ class AppControlAndAutoDisableTest {
         }
     }
 
+    private fun localTimeMs(year: Int, monthZeroBased: Int, day: Int, hour: Int, minute: Int = 0): Long {
+        return Calendar.getInstance().apply {
+            set(year, monthZeroBased, day, hour, minute, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+    }
+
     @Test
-    fun autoDisablesAfterTenFailuresAndSkipsAutoRecheckAndRouter() {
-        var now = 1_000_000_000L
+    fun automaticFailuresNeverPermanentlyDisableAndAlwaysRetestNextDay() {
+        var now = localTimeMs(2026, Calendar.DECEMBER, 28, 8, 0)
         val store = MemoryPersistence()
         val mgr = ModelHealthManager(store, clock = { now })
 
-        repeat(9) {
-            now += 60_000L
-            val rec = mgr.recordFailure("p1", "gemini-2.0-flash", "模型不存在 (404)")!!
-            assertFalse("Should not auto-disable on attempt ${it + 1}", rec.permanentlyDisabled)
+        // Even 12 failures across multiple days NEVER set permanentlyDisabled = true
+        repeat(4) { dayOffset ->
+            listOf(9, 12, 15).forEach { hour ->
+                now = localTimeMs(2026, Calendar.DECEMBER, 28 + dayOffset, hour, 0)
+                val rec = mgr.recordFailure("p1", "gemini-2.0-flash", "模型不存在 (404)")!!
+                assertFalse("Automatic failure must never permanently disable", rec.permanentlyDisabled)
+            }
+            assertEquals(ModelHealthStatus.DAILY_PAUSED, mgr.getRecord("p1", "gemini-2.0-flash")?.status(now))
         }
-        now += 60_000L
-        val tenth = mgr.recordFailure("p1", "gemini-2.0-flash", "模型不存在 (404)")!!
-        assertTrue(tenth.permanentlyDisabled)
-        assertEquals(ModelHealthStatus.DISABLED, tenth.status(now))
 
-        // Survives reload from persistence
+        assertEquals(12, mgr.getRecord("p1", "gemini-2.0-flash")?.failureCount)
+
+        // Next day re-enables for spaced retest automatically
+        val nextDay = localTimeMs(2026, Calendar.DECEMBER, 32, 9, 0)
+        val reloaded = ModelHealthManager(store, clock = { nextDay })
+        assertEquals(ModelHealthStatus.DUE_RECHECK, reloaded.getRecord("p1", "gemini-2.0-flash")?.status(nextDay))
+        assertEquals(1, reloaded.getModelsDueForRecheck(ModelHealthManager.DAY_MS, nextDay).size)
+    }
+
+    @Test
+    fun manualDisablePermanentlyExcludesModelFromRouterAndAutoRecheck() {
+        val now = localTimeMs(2026, Calendar.DECEMBER, 28, 10, 0)
+        val store = MemoryPersistence()
+        val mgr = ModelHealthManager(store, clock = { now })
+
+        mgr.disableModel("p1", "gemini-2.0-flash", "用户手动禁用")
         val reloaded = ModelHealthManager(store, clock = { now + 365 * ModelHealthManager.DAY_MS })
         val loadedRec = reloaded.getRecord("p1", "gemini-2.0-flash")!!
+        assertTrue(loadedRec.permanentlyDisabled)
         assertEquals(ModelHealthStatus.DISABLED, loadedRec.status(now + 365 * ModelHealthManager.DAY_MS))
         assertTrue(reloaded.getModelsDueForRecheck(ModelHealthManager.DAY_MS).isEmpty())
 
-        // Excluded from AutoModelRouter permanently
         val provider = ProviderConfig(
             id = "p1",
             name = "Gemini",
@@ -72,26 +96,23 @@ class AppControlAndAutoDisableTest {
         )
         assertFalse(ranked.any { it.model == "gemini-2.0-flash" })
         assertTrue(ranked.any { it.model == "gemini-3.1-pro-preview" })
+
+        reloaded.releaseModel(loadedRec.key)
+        assertNull(reloaded.getRecord("p1", "gemini-2.0-flash"))
     }
 
     @Test
-    fun autoDisablesAfterFiveFailuresSpanningThreeDays() {
-        var now = 1_000_000_000L
-        val mgr = ModelHealthManager(MemoryPersistence(), clock = { now })
+    fun liveCallFiltersQuietRoomSingleCharHallucinations() {
+        assertTrue(LiveCallController.isLikelyNoiseHallucination("啊", 400L))
+        assertTrue(LiveCallController.isLikelyNoiseHallucination("是。", 500L))
+        assertTrue(LiveCallController.isLikelyNoiseHallucination("嘘！", 1200L))
+        assertTrue(LiveCallController.isLikelyNoiseHallucination("嗯", 350L))
+        assertTrue(LiveCallController.isLikelyNoiseHallucination("shh", 600L))
+        assertTrue(LiveCallController.isLikelyNoiseHallucination("  ", 1000L))
 
-        repeat(4) {
-            mgr.recordFailure("p1", "old-model", "服务商服务器异常 (503)")
-            now += ModelHealthManager.HOUR_MS
-        }
-        // Jump past 3 days since first failure
-        now += 3 * ModelHealthManager.DAY_MS
-        val fifth = mgr.recordFailure("p1", "old-model", "服务商服务器异常 (503)")!!
-        assertTrue(fifth.permanentlyDisabled)
-        assertEquals(ModelHealthStatus.DISABLED, fifth.status(now))
-
-        // Releasing restores it cleanly
-        mgr.releaseModel(fifth.key)
-        assertNull(mgr.getRecord("p1", "old-model"))
+        assertFalse(LiveCallController.isLikelyNoiseHallucination("你好", 500L))
+        assertFalse(LiveCallController.isLikelyNoiseHallucination("今天天气怎么样", 1400L))
+        assertFalse(LiveCallController.isLikelyNoiseHallucination("我桌子上摆了些什么东西啊", 1800L))
     }
 
     @Test

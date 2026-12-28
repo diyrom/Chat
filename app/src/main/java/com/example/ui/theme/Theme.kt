@@ -1,6 +1,8 @@
 package com.example.ui.theme
 
 import android.app.Activity
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -8,6 +10,7 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
@@ -89,6 +92,7 @@ enum class ThemeMode(val label: String) {
     LIGHT("浅色模式")
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun OmniChatTheme(
     themeMode: ThemeMode = ThemeMode.DARK,
@@ -114,10 +118,12 @@ fun OmniChatTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = OmniChatTypography,
-        shapes = OmniChatShapes,
-        content = content
-    )
+    CompositionLocalProvider(LocalOverscrollFactory provides null) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = OmniChatTypography,
+            shapes = OmniChatShapes,
+            content = content
+        )
+    }
 }

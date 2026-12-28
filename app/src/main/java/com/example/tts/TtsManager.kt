@@ -72,6 +72,7 @@ class TtsManager(
     private var completedUtterances = 0
     private var pendingAndroidTask: (() -> Unit)? = null
     private var engineInitFailed = false
+    private var activeAndroidFallback: (() -> Boolean)? = null
 
     // Dedicated fast client for TTS so stalled cloud relays never block playback for 60s+
     private val ttsHttpClient by lazy {
@@ -172,6 +173,9 @@ class TtsManager(
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         scope.launch {
+                            val retry = activeAndroidFallback
+                            activeAndroidFallback = null
+                            if (retry?.invoke() == true) return@launch
                             resetIdleState()
                             onError("本机语音朗读失败，请检查系统语音包或切换音色")
                         }
@@ -179,6 +183,9 @@ class TtsManager(
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
                         scope.launch {
+                            val retry = activeAndroidFallback
+                            activeAndroidFallback = null
+                            if (retry?.invoke() == true) return@launch
                             resetIdleState()
                             onError("本机语音朗读失败 (错误码 $errorCode)，请检查系统语音引擎设置")
                         }
@@ -328,18 +335,30 @@ class TtsManager(
             }
             TtsEngineType.OPENAI_COMPATIBLE -> {
                 if (!UrlResolver.isValidHttpUrl(apiBaseUrl)) {
-                    onError("请先在「偏好设置 → 语音播报」中填写有效的开源语音接口地址，或切换为 Gemini / 本机语音")
+                    fallbackToAndroidTts(
+                        messageId = messageId,
+                        rawText = rawText,
+                        skipCodeBlocks = skipCodeBlocks,
+                        speechRate = speechRate,
+                        pitch = pitch,
+                        systemVoiceName = systemVoiceName,
+                        notice = "未配置有效开源语音地址，已自动切换本机自然语音朗读"
+                    )
                     return
                 }
                 speakWithOpenAiCompatible(
                     messageId = messageId,
+                    rawText = rawText,
                     naturalText = naturalText,
                     baseUrl = apiBaseUrl,
                     apiKey = apiKey,
                     model = apiModel,
                     voice = apiVoice,
                     speed = speechRate,
-                    toneStyle = toneStyle
+                    toneStyle = toneStyle,
+                    skipCodeBlocks = skipCodeBlocks,
+                    pitch = pitch,
+                    systemVoiceName = systemVoiceName
                 )
             }
             TtsEngineType.ANDROID_ENHANCED -> {
@@ -478,7 +497,22 @@ class TtsManager(
             result.fold(
                 onSuccess = { (file, candidate) ->
                     _state.update { it.copy(lastDiagnostic = "") }
-                    playAudioFile(messageId, file, "正在播放「${candidate.providerName}」真人语音...")
+                    playAudioFile(
+                        messageId = messageId,
+                        file = file,
+                        statusText = "正在播放「${candidate.providerName}」真人语音...",
+                        onPlaybackFallback = {
+                            fallbackToAndroidTts(
+                                messageId = messageId,
+                                rawText = rawText,
+                                skipCodeBlocks = skipCodeBlocks,
+                                speechRate = speechRate,
+                                pitch = pitch,
+                                systemVoiceName = systemVoiceName,
+                                notice = "云端音频播放失败，已自动切换本机自然语音朗读"
+                            )
+                        }
+                    )
                 },
                 onFailure = { err ->
                     if (err is kotlinx.coroutines.CancellationException) return@fold
@@ -882,13 +916,17 @@ class TtsManager(
 
     private fun speakWithOpenAiCompatible(
         messageId: String,
+        rawText: String,
         naturalText: String,
         baseUrl: String,
         apiKey: String,
         model: String,
         voice: String,
         speed: Float,
-        toneStyle: TtsToneStyle
+        toneStyle: TtsToneStyle,
+        skipCodeBlocks: Boolean,
+        pitch: Float,
+        systemVoiceName: String
     ) {
         _state.update {
             it.copy(
@@ -922,7 +960,7 @@ class TtsManager(
                     }
                     val cacheDir = File(appContext.cacheDir, "tts").apply { if (!exists()) mkdirs() }
                     val outFile = File(cacheDir, "tts_${messageId.take(8)}_${System.currentTimeMillis()}.mp3")
-                    AiApiClient.httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    ttsHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         if (!resp.isSuccessful) {
                             val err = resp.body?.string().orEmpty()
                             error(AiApiClient.formatHttpError(resp.code, err))
@@ -939,11 +977,36 @@ class TtsManager(
             }
             result.fold(
                 onSuccess = { file ->
-                    playAudioFile(messageId, file, "正在播放开源神经语音...")
+                    playAudioFile(
+                        messageId = messageId,
+                        file = file,
+                        statusText = "正在播放开源神经语音...",
+                        onPlaybackFallback = {
+                            fallbackToAndroidTts(
+                                messageId = messageId,
+                                rawText = rawText,
+                                skipCodeBlocks = skipCodeBlocks,
+                                speechRate = speed,
+                                pitch = pitch,
+                                systemVoiceName = systemVoiceName,
+                                notice = "云端音频播放失败，已自动切换本机自然语音朗读"
+                            )
+                        }
+                    )
                 },
                 onFailure = { err ->
-                    resetIdleState()
-                    onError("开源语音合成失败：${err.message ?: "请检查地址与 Key"}")
+                    if (err is kotlinx.coroutines.CancellationException) return@fold
+                    val reason = err.message ?: "请检查地址与 Key"
+                    _state.update { it.copy(lastDiagnostic = "开源语音失败：$reason") }
+                    fallbackToAndroidTts(
+                        messageId = messageId,
+                        rawText = rawText,
+                        skipCodeBlocks = skipCodeBlocks,
+                        speechRate = speed,
+                        pitch = pitch,
+                        systemVoiceName = systemVoiceName,
+                        notice = "开源语音暂不可用，已自动切换本机自然语音朗读"
+                    )
                 }
             )
         }
@@ -954,11 +1017,13 @@ class TtsManager(
         segments: List<SpeechTextCleaner.SpeechSegment>,
         speechRate: Float,
         pitch: Float,
-        voiceName: String
+        voiceName: String,
+        forceOffline: Boolean = false
     ) {
         val runTask = {
             val tts = androidTts
             if (tts == null) {
+                activeAndroidFallback = null
                 resetIdleState()
                 onError("系统语音引擎初始化失败，请检查系统文字转语音服务")
             } else {
@@ -978,12 +1043,36 @@ class TtsManager(
                     }
                 }
                 if (!langOk) {
+                    activeAndroidFallback = null
                     resetIdleState()
                     onError("当前设备缺少对应语言语音包，请在系统设置→文字转语音中下载中文语音包")
                 } else {
-                    val chosenVoice = pickBestVoice(tts, voiceName, hasChinese)
+                    val chosenVoice = pickBestVoice(tts, voiceName, hasChinese, forceOffline)
                     if (chosenVoice != null) {
                         runCatching { tts.voice = chosenVoice }
+                    }
+
+                    // If selected voice requires network, prepare one automatic fallback to an offline voice
+                    activeAndroidFallback = if (!forceOffline && chosenVoice?.isNetworkConnectionRequired == true) {
+                        {
+                            val offlineVoice = pickBestVoice(tts, "", hasChinese, forceOffline = true)
+                            if (offlineVoice != null && !offlineVoice.isNetworkConnectionRequired) {
+                                onNotice("在线音色暂不可用，已切换本机离线语音")
+                                speakWithAndroidTts(
+                                    messageId = messageId,
+                                    segments = segments,
+                                    speechRate = speechRate,
+                                    pitch = pitch,
+                                    voiceName = "",
+                                    forceOffline = true
+                                )
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    } else {
+                        null
                     }
 
                     tts.setSpeechRate(speechRate.coerceIn(0.6f, 1.6f))
@@ -996,7 +1085,7 @@ class TtsManager(
                             isSpeaking = true,
                             isSynthesizing = false,
                             activeMessageId = messageId,
-                            currentStatusText = "正在本机自然朗读..."
+                            currentStatusText = if (forceOffline) "正在本机离线朗读..." else "正在本机自然朗读..."
                         )
                     }
 
@@ -1024,8 +1113,12 @@ class TtsManager(
                         }
                     }
                     if (!anyQueued || speakFailed) {
-                        resetIdleState()
-                        onError("本机语音引擎播放失败，请确认系统文字转语音服务可用（如讯飞或 Google TTS）")
+                        val retry = activeAndroidFallback
+                        activeAndroidFallback = null
+                        if (retry?.invoke() != true) {
+                            resetIdleState()
+                            onError("本机语音引擎播放失败，请确认系统文字转语音服务可用（如讯飞或 Google TTS）")
+                        }
                     }
                 }
             }
@@ -1048,14 +1141,24 @@ class TtsManager(
         }
     }
 
-    private fun pickBestVoice(tts: TextToSpeech, preferredName: String, hasChinese: Boolean): Voice? {
+    private fun pickBestVoice(
+        tts: TextToSpeech,
+        preferredName: String,
+        hasChinese: Boolean,
+        forceOffline: Boolean = false
+    ): Voice? {
         val voices = runCatching { tts.voices?.toList().orEmpty() }.getOrDefault(emptyList())
         if (voices.isEmpty()) return null
-        if (preferredName.isNotBlank()) {
-            voices.firstOrNull { it.name == preferredName }?.let { return it }
+        val filteredVoices = if (forceOffline) {
+            voices.filterNot { it.isNetworkConnectionRequired }.ifEmpty { voices }
+        } else {
+            voices
+        }
+        if (!forceOffline && preferredName.isNotBlank()) {
+            filteredVoices.firstOrNull { it.name == preferredName }?.let { return it }
         }
         val langPrefix = if (hasChinese) "zh" else "en"
-        return voices
+        return filteredVoices
             .filter { it.locale.language.equals(langPrefix, true) }
             .sortedWith(
                 compareByDescending<Voice> { it.quality }
@@ -1065,7 +1168,12 @@ class TtsManager(
             .firstOrNull()
     }
 
-    private fun playAudioFile(messageId: String, file: File, statusText: String) {
+    private fun playAudioFile(
+        messageId: String,
+        file: File,
+        statusText: String,
+        onPlaybackFallback: (() -> Unit)? = null
+    ) {
         runCatching {
             releasePlayer()
             mediaPlayer = MediaPlayer().apply {
@@ -1095,15 +1203,25 @@ class TtsManager(
                 setOnErrorListener { _, _, _ ->
                     file.delete()
                     releasePlayer()
-                    resetIdleState()
-                    onError("音频播放失败")
+                    if (onPlaybackFallback != null) {
+                        onPlaybackFallback()
+                    } else {
+                        resetIdleState()
+                        onError("音频播放失败")
+                    }
                     true
                 }
                 prepareAsync()
             }
         }.onFailure {
-            onError("无法播放合成音频：${it.message}")
-            stop()
+            file.delete()
+            releasePlayer()
+            if (onPlaybackFallback != null) {
+                onPlaybackFallback()
+            } else {
+                onError("无法播放合成音频：${it.message}")
+                stop()
+            }
         }
     }
 
@@ -1122,6 +1240,7 @@ class TtsManager(
         synthJob?.cancel()
         synthJob = null
         pendingAndroidTask = null
+        activeAndroidFallback = null
         runCatching { androidTts?.stop() }
         releasePlayer()
         resetIdleState()
