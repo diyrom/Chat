@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -56,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,7 +87,8 @@ fun AttachmentPickerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainer
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        contentWindowInsets = { BottomSheetDefaults.windowInsets }
     ) {
         Column(
             modifier = Modifier
@@ -324,7 +327,7 @@ fun AttachmentPreviewDialog(
                             .heightIn(max = 360.dp)
                             .clip(RoundedCornerShape(12.dp))
                     ) {
-                        LazyColumn {
+                        LazyColumn(overscrollEffect = null) {
                             item {
                                 CodeBlockCard(
                                     language = attachment.language.ifBlank { "text" },
@@ -432,10 +435,13 @@ fun ModelSwitcherSheet(
         pickerRows.count { it is PickerRow.ModelEntry }
     }
 
+    val consumeBottomOverscroll = rememberConsumeVerticalOverscrollConnection(consumeUpwardOnly = true)
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surfaceContainer
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        contentWindowInsets = { BottomSheetDefaults.windowInsets }
     ) {
         Column(
             modifier = Modifier
@@ -644,9 +650,11 @@ fun ModelSwitcherSheet(
                     }
                 } else {
                     LazyColumn(
+                        overscrollEffect = null,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 380.dp)
+                            .nestedScroll(consumeBottomOverscroll)
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                         verticalArrangement = Arrangement.spacedBy(1.dp)

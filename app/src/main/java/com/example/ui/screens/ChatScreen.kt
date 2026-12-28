@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.PushPin
@@ -78,6 +79,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -457,6 +459,7 @@ fun ChatScreen(
 
                     Spacer(Modifier.height(10.dp))
                     LazyColumn(
+                        overscrollEffect = null,
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -606,6 +609,16 @@ fun ChatScreen(
                         lastVisible >= (listState.layoutInfo.totalItemsCount - 3).coerceAtLeast(0)
                     }
                 }
+                val showScrollToBottom by remember {
+                    derivedStateOf {
+                        val total = listState.layoutInfo.totalItemsCount
+                        if (total <= 1) false
+                        else {
+                            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                            lastVisible < total - 1 && listState.canScrollForward
+                        }
+                    }
+                }
                 LaunchedEffect(state.messages.size) {
                     if (state.messages.isNotEmpty() && shouldAutoScroll && !listState.isScrollInProgress) {
                         listState.scrollToItem(state.messages.lastIndex)
@@ -633,6 +646,7 @@ fun ChatScreen(
                     } else {
                         LazyColumn(
                             state = listState,
+                            overscrollEffect = null,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -671,6 +685,35 @@ fun ChatScreen(
                                         onDelete = { onDeleteMessage(msg.id) }
                                     )
                                 }
+                            }
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showScrollToBottom && state.messages.isNotEmpty(),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 14.dp, bottom = 12.dp)
+                        ) {
+                            SmallFloatingActionButton(
+                                onClick = {
+                                    scope.launch {
+                                        if (state.messages.isNotEmpty()) {
+                                            listState.animateScrollToItem(state.messages.lastIndex)
+                                        }
+                                    }
+                                },
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                contentColor = MaterialTheme.colorScheme.primary,
+                                shape = CircleShape,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("scroll_to_bottom_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "回到底部",
+                                    modifier = Modifier.size(24.dp)
+                                )
                             }
                         }
                     }
@@ -1024,6 +1067,7 @@ private fun EmptyChatWelcome(
     } else null
 
     LazyColumn(
+        overscrollEffect = null,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 22.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

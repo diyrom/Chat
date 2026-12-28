@@ -388,19 +388,19 @@ class LiveCallController(
                             speechChunks.clear()
                             speechChunks.addAll(preRoll)
                             preRoll.clear()
-                            _state.update { it.copy(statusDetail = "听到你的声音了…") }
+                            _state.update { it.copy(statusDetail = "听到你的声音了，请说完再停顿…") }
                         }
                     } else {
                         speechChunks.add(chunk)
-                        if (rms >= 4.2f) {
+                        if (rms >= 3.6f) {
                             lastVoiceAt = now
                             voicedChunks++
                         }
                         val silenceMs = now - lastVoiceAt
                         val durMs = now - speechStartAt
-                        if ((silenceMs >= 1100L && durMs >= 600L) || durMs >= 18_000L) {
+                        if ((silenceMs >= 2100L && durMs >= 650L) || durMs >= 28_000L) {
                             val totalVoicedMs = voicedChunks * 100L
-                            val hasEnoughSpeech = voicedChunks >= 3 && durMs >= 600L
+                            val hasEnoughSpeech = voicedChunks >= 3 && durMs >= 650L
                             val captured = if (hasEnoughSpeech) SttAudioUtils.combineChunks(speechChunks) else ShortArray(0)
                             speechChunks.clear()
                             inSpeech = false

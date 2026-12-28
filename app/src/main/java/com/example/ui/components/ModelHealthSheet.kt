@@ -46,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -315,10 +316,13 @@ fun ModelHealthSheet(
                         }
                     }
                 } else {
+                    val healthOverscroll = rememberConsumeVerticalOverscrollConnection()
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 320.dp),
+                            .heightIn(max = 320.dp)
+                            .nestedScroll(healthOverscroll),
+                        overscrollEffect = null,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(sortedRecords, key = { it.key }) { record ->
@@ -504,10 +508,13 @@ fun ModelHealthSheet(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    val catalogOverscroll = rememberConsumeVerticalOverscrollConnection()
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 360.dp),
+                            .heightIn(max = 360.dp)
+                            .nestedScroll(catalogOverscroll),
+                        overscrollEffect = null,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(filteredCatalog, key = { it.key }) { entry ->

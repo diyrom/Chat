@@ -1,5 +1,7 @@
 package com.example.routing
 
+import com.example.speech.SttMode
+import com.example.tts.TtsEngineType
 import com.example.ui.theme.ThemeMode
 
 sealed class AppCommand {
@@ -8,28 +10,34 @@ sealed class AppCommand {
     data class EnableModelsByQuery(val query: String) : AppCommand()
     data object EnableAllModels : AppCommand()
     data object ShowDisabledModels : AppCommand()
+    data object ShowSupportedCommands : AppCommand()
     data class SetAutoRoute(val enabled: Boolean) : AppCommand()
     data class SetStreaming(val enabled: Boolean) : AppCommand()
     data class SetShowReasoning(val enabled: Boolean) : AppCommand()
     data class SetTtsAutoRead(val enabled: Boolean) : AppCommand()
     data class SetTtsSkipCode(val skip: Boolean) : AppCommand()
+    data class SetTtsSpeechRate(val rate: Float) : AppCommand()
+    data class SetTtsPitch(val pitch: Float) : AppCommand()
+    data class SetTtsEngine(val engine: TtsEngineType) : AppCommand()
+    data class SetSttMode(val mode: SttMode) : AppCommand()
+    data class SetSystemPrompt(val prompt: String) : AppCommand()
     data class SetTheme(val mode: ThemeMode) : AppCommand()
     data class SetRecheckHours(val hours: Int) : AppCommand()
 }
 
 /**
  * Deterministic local command parser allowing the user to control OmniChat's own
- * permissions, model blocklist ("小黑屋 / 永久禁用"), and preferences directly from chat.
+ * permissions, model blocklist ("小黑屋 / 手动禁用"), and preferences directly from chat or voice call.
  */
 object AppControlAgent {
 
-    private val QUESTION_GUARDS = listOf(
-        "有没有", "可不可以", "能不能", "是不是", "是否", "怎么", "如何",
-        "为什么", "为何", "如果", "假如", "吗", "呢", "？", "?", "什么权限", "什么意思"
+    private val PURE_QUESTION_GUARDS = listOf(
+        "有没有", "是不是", "是否", "怎么", "如何", "为什么", "为何",
+        "如果", "假如", "什么权限", "什么意思", "介绍一下", "什么是"
     )
 
     private val DISABLE_VERBS = listOf(
-        "永久禁用", "禁用掉", "禁用", "屏蔽掉", "屏蔽", "拉黑", "封禁", "停用",
+        "永久禁用", "手动禁用", "禁用掉", "禁用", "屏蔽掉", "屏蔽", "拉黑", "封禁", "停用",
         "关小黑屋", "关进小黑屋", "放进小黑屋", "扔进小黑屋", "加入小黑屋",
         "关到小黑屋", "ban掉", "ban ", "以后不要用", "以后不用", "不要再用", "不再使用"
     )
@@ -47,8 +55,8 @@ object AppControlAgent {
         "查看", "看看", "有哪些", "哪些模型", "列出", "列表", "清单"
     )
 
-    private val TURN_ON_VERBS = listOf("打开", "开启", "启用", "设为开", "打开一下", "显示")
-    private val TURN_OFF_VERBS = listOf("关闭", "关掉", "停用", "禁用", "隐藏", "设为关", "取消")
+    private val TURN_ON_VERBS = listOf("打开", "开启", "启用", "设为开", "打开一下", "显示", "开一下", "打开吧")
+    private val TURN_OFF_VERBS = listOf("关闭", "关掉", "停用", "禁用", "隐藏", "设为关", "取消", "关一下", "关掉吧")
 
     private val VERSION_BELOW_REGEX = Regex(
         """([a-zA-Z]{2,20})\s*[-_ ]?\s*(\d+(?:\.\d+)?)\s*(?:版本)?\s*(?:以下|之前|更低|小于)"""
@@ -59,11 +67,32 @@ object AppControlAgent {
     private val LOWER_THAN_REGEX = Regex(
         """(?:低于|小于)\s*([a-zA-Z]{2,20})\s*[-_ ]?\s*(\d+(?:\.\d+)?)"""
     )
+    private val NUMBER_REGEX = Regex("""(\d+(?:\.\d+)?)""")
+    private val SYSTEM_PROMPT_REGEX = Regex(
+        """^(?:请)?(?:帮我)?(?:把|将)?(?:全局)?(?:系统)?提示词(?:改成|改为|设为|设置为|换成)[：:\s]*(.+)$"""
+    )
 
     fun detectCommand(rawPrompt: String): AppCommand? {
         val text = rawPrompt.trim()
-        if (text.isEmpty() || text.length > 100) return null
+        if (text.isEmpty() || text.length > 220) return null
         val lower = text.lowercase()
+
+        // Help command listing what OmniChat can self-control
+        if ((lower.contains("能控制") || lower.contains("可以控制") || lower.contains("支持哪些") || lower.contains("能改哪些") || lower.contains("控制指令")) &&
+            (lower.contains("参数") || lower.contains("设置") || lower.contains("app") || lower.contains("软件") || lower.contains("指令"))
+        ) {
+            return AppCommand.ShowSupportedCommands
+        }
+
+        // System prompt direct override (allow longer text)
+        SYSTEM_PROMPT_REGEX.find(text)?.let { match ->
+            val nextPrompt = match.groupValues[1].trim()
+            if (nextPrompt.length >= 2) {
+                return AppCommand.SetSystemPrompt(nextPrompt)
+            }
+        }
+
+        if (text.length > 120) return null
 
         // Allow status queries even when phrased with "哪些" (e.g. "看看哪些模型被禁用了")
         if (QUERY_VERBS.any { lower.contains(it) } &&
@@ -73,41 +102,69 @@ object AppControlAgent {
             return AppCommand.ShowDisabledModels
         }
 
-        // Do not hijack general questions / explanations about capabilities
-        if (QUESTION_GUARDS.any { lower.contains(it) }) return null
+        // Pure capability/how-to questions should never execute mutations
+        if (PURE_QUESTION_GUARDS.any { lower.contains(it) }) return null
+
+        // Strip polite conversational wrappers ("能不能帮我...", "可不可以...", "...好吗？")
+        val isPoliteRequest = lower.startsWith("能不能帮我") || lower.startsWith("可不可以帮我") ||
+            lower.startsWith("能不能把") || lower.startsWith("可不可以把") ||
+            lower.startsWith("帮我") || lower.startsWith("麻烦帮我") || lower.startsWith("请帮我")
+        if (!isPoliteRequest && (lower.contains("能不能") || lower.contains("可不可以"))) {
+            return null
+        }
+
+        val commandText = stripPoliteWrappers(text)
+        val cmdLower = commandText.lowercase()
 
         // 1. Model version-range disable (e.g. "把 gemini 3.0 以下的模型全部禁用")
-        if (DISABLE_VERBS.any { lower.contains(it) } || lower.contains("小黑屋")) {
-            parseVersionBelow(lower)?.let { (family, version) ->
+        if (DISABLE_VERBS.any { cmdLower.contains(it) } || cmdLower.contains("小黑屋")) {
+            parseVersionBelow(cmdLower)?.let { (family, version) ->
                 return AppCommand.DisableBelowVersion(family = family, maxVersionExclusive = version)
             }
         }
 
         // 2. Enable / release models
-        if (ENABLE_VERBS.any { lower.contains(it) } &&
-            !containsPreferenceTarget(lower)
+        if (ENABLE_VERBS.any { cmdLower.contains(it) } &&
+            !containsPreferenceTarget(cmdLower)
         ) {
-            if (lower.contains("全部") || lower.contains("所有") || lower.contains("所有小黑屋")) {
+            if (cmdLower.contains("全部") || cmdLower.contains("所有") || cmdLower.contains("所有小黑屋")) {
                 return AppCommand.EnableAllModels
             }
-            val target = extractTargetToken(text, ENABLE_VERBS)
+            val target = extractTargetToken(commandText, ENABLE_VERBS)
             if (target.isNotBlank()) {
                 return AppCommand.EnableModelsByQuery(target)
             }
         }
 
         // 3. Explicit model disable by name/prefix (e.g. "把 gemini-2.0-flash 禁用", "以后不要用 xxx")
-        if (DISABLE_VERBS.any { lower.contains(it) } &&
-            !containsPreferenceTarget(lower)
+        if (DISABLE_VERBS.any { cmdLower.contains(it) } &&
+            !containsPreferenceTarget(cmdLower)
         ) {
-            val target = extractTargetToken(text, DISABLE_VERBS)
+            val target = extractTargetToken(commandText, DISABLE_VERBS)
             if (target.isNotBlank()) {
                 return AppCommand.DisableModelsByQuery(target)
             }
         }
 
         // 4. App preference toggles & settings
-        return parsePreferenceCommand(lower)
+        return parsePreferenceCommand(cmdLower)
+    }
+
+    private fun stripPoliteWrappers(input: String): String {
+        var s = input.trim().trimEnd('？', '?', '。', '！', '!', '，', ',')
+        listOf("能不能帮我", "可不可以帮我", "麻烦帮我", "请帮我", "帮我", "能不能", "可不可以", "给我", "请")
+            .forEach { prefix ->
+                if (s.startsWith(prefix)) {
+                    s = s.removePrefix(prefix).trim()
+                }
+            }
+        listOf("好吗", "可以吗", "行吗", "好不好", "一下吧", "吧", "呀", "啊", "呢", "吗", "啦")
+            .forEach { suffix ->
+                if (s.endsWith(suffix) && s.length > suffix.length + 2) {
+                    s = s.removeSuffix(suffix).trim()
+                }
+            }
+        return s
     }
 
     private fun parseVersionBelow(lower: String): Pair<String, Double>? {
@@ -140,7 +197,8 @@ object AppControlAgent {
         val targets = listOf(
             "万阳路由", "智能路由", "自动路由", "流式输出", "流式", "思考过程", "推理过程",
             "自动朗读", "自动播报", "跳过代码", "深色模式", "暗黑模式", "浅色模式", "明亮模式",
-            "跟随系统", "自动复检", "复检周期", "放风周期"
+            "跟随系统", "自动复检", "复检周期", "放风周期", "语速", "音调", "语音引擎",
+            "语音播报", "语音识别", "系统提示词", "全局提示词"
         )
         return targets.any { lower.contains(it) }
     }
@@ -161,7 +219,7 @@ object AppControlAgent {
             if (turnOn && !turnOff) return AppCommand.SetShowReasoning(true)
             if (turnOff && !turnOn) return AppCommand.SetShowReasoning(false)
         }
-        if (lower.contains("自动朗读") || lower.contains("自动播报")) {
+        if (lower.contains("自动朗读") || lower.contains("自动播报") || lower.contains("自动读")) {
             if (turnOn && !turnOff) return AppCommand.SetTtsAutoRead(true)
             if (turnOff && !turnOn) return AppCommand.SetTtsAutoRead(false)
         }
@@ -171,6 +229,43 @@ object AppControlAgent {
         }
         if (lower.contains("朗读包含代码") || lower.contains("播报包含代码")) {
             return AppCommand.SetTtsSkipCode(false)
+        }
+        if (lower.contains("语速")) {
+            NUMBER_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let { n ->
+                if (n in 0.5f..2.0f) return AppCommand.SetTtsSpeechRate(n.coerceIn(0.6f, 1.6f))
+            }
+            return when {
+                lower.contains("慢") || lower.contains("低") -> AppCommand.SetTtsSpeechRate(0.85f)
+                lower.contains("快") || lower.contains("高") -> AppCommand.SetTtsSpeechRate(1.25f)
+                lower.contains("正常") || lower.contains("默认") || lower.contains("恢复") -> AppCommand.SetTtsSpeechRate(1.0f)
+                else -> null
+            }
+        }
+        if (lower.contains("音调")) {
+            NUMBER_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.let { n ->
+                if (n in 0.7f..1.3f) return AppCommand.SetTtsPitch(n.coerceIn(0.75f, 1.25f))
+            }
+            return when {
+                lower.contains("低") || lower.contains("沉") -> AppCommand.SetTtsPitch(0.9f)
+                lower.contains("高") || lower.contains("尖") -> AppCommand.SetTtsPitch(1.12f)
+                lower.contains("正常") || lower.contains("默认") || lower.contains("恢复") -> AppCommand.SetTtsPitch(1.0f)
+                else -> null
+            }
+        }
+        if (lower.contains("语音播报") || lower.contains("语音引擎") || lower.contains("朗读引擎") || lower.contains("用系统语音") || lower.contains("用本机语音") || lower.contains("切换本机语音")) {
+            return when {
+                lower.contains("本机") || lower.contains("本地") || lower.contains("系统") -> AppCommand.SetTtsEngine(TtsEngineType.ANDROID_ENHANCED)
+                lower.contains("gemini") -> AppCommand.SetTtsEngine(TtsEngineType.GEMINI_TTS)
+                lower.contains("开源") || lower.contains("openai") -> AppCommand.SetTtsEngine(TtsEngineType.OPENAI_COMPATIBLE)
+                else -> null
+            }
+        }
+        if (lower.contains("语音识别")) {
+            return when {
+                lower.contains("本地") || lower.contains("离线") || lower.contains("sherpa") -> AppCommand.SetSttMode(SttMode.SHERPA_LOCAL)
+                lower.contains("系统") || lower.contains("本机") -> AppCommand.SetSttMode(SttMode.SYSTEM_NATIVE)
+                else -> null
+            }
         }
         if (lower.contains("深色模式") || lower.contains("暗色模式") || lower.contains("暗黑模式") || lower.contains("深色主题")) {
             return AppCommand.SetTheme(ThemeMode.DARK)
@@ -196,7 +291,7 @@ object AppControlAgent {
 
     private fun extractTargetToken(original: String, verbs: List<String>): String {
         var cleaned = original.trim()
-        val prefixes = listOf("请帮我", "麻烦帮我", "帮我", "给我", "请", "把", "将", "让")
+        val prefixes = listOf("把", "将", "让")
         prefixes.forEach { p ->
             if (cleaned.startsWith(p)) cleaned = cleaned.removePrefix(p).trim()
         }
@@ -216,18 +311,19 @@ object AppControlAgent {
         return fallback.trim().take(48)
     }
 
-    /**
-     * Extracts the numeric version for a given model family from a model ID, e.g.:
-     *   extractModelVersion("gemini-2.5-flash", "gemini") == 2.5
-     *   extractModelVersion("models/gemini-3-flash-preview", "gemini") == 3.0
-     *   extractModelVersion("google/gemini-3.1-pro-preview", "gemini") == 3.1
-     */
     fun extractModelVersion(modelId: String, family: String): Double? {
         val m = modelId.lowercase().trim()
         val f = Regex.escape(family.lowercase().trim())
         val regex = Regex("""(?:^|[/\-_\s])$f[-_ ]?(\d+(?:\.\d+)?)""")
         return regex.find(m)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
     }
+
+    const val SUPPORTED_COMMANDS_SUMMARY: String = """我已具备本地自控权限，你可以直接在**对话框或语音通话**里对我说：
+
+• **模型屏蔽/恢复**：「把 gemini 3.0 以下的模型全部禁用」「以后不要用 gemini-2.0-flash」「恢复 gemini」「把小黑屋所有模型放出来」「看看哪些模型被禁用了」
+• **路由与输出**：「打开/关闭万阳路由」「打开/关闭流式输出」「显示/隐藏思考过程」
+• **语音与识别**：「打开/关闭自动播报」「语速调慢/调快/设为1.2」「音调低一点/正常」「切换本机语音播报」「语音识别切换到本地/系统」
+• **界面与提示词**：「切换浅色/深色/跟随系统模式」「把自动复检周期设为3天」「把系统提示词改成……（内容）」"""
 
     private val STOP_WORDS = setOf("ai", "app", "ban", "ok", "api", "key", "tts", "stt", "ver", "version")
 }

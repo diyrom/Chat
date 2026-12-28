@@ -2,6 +2,7 @@ package com.example
 
 import com.example.weather.WanyangIdentity
 import com.example.weather.WeatherAssistant
+import com.example.weather.WeatherForecast
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -110,6 +111,8 @@ class WeatherAndIdentityTest {
             "今天会下雨吗",
             "今天会不会下雨",
             "今天需要带伞吗",
+            "今天有没有雨",
+            "今天有雨吗",
             "我这边天气好不好",
             "这儿冷不冷",
             "外面下雨了吗",
@@ -121,5 +124,31 @@ class WeatherAndIdentityTest {
             assertNotNull("Expected weather intent for: $p", intent)
             assertNull("Expected auto current location (null place) for: $p but got '${intent!!.placeName}'", intent.placeName)
         }
+    }
+
+    @Test
+    fun formatSpokenForecastIsConciseAndIncludesRainAndTemp() {
+        val sample = WeatherForecast(
+            locationName = "深圳",
+            locationSource = "GPS",
+            date = LocalDate.of(2026, 12, 28),
+            dateLabel = "今天",
+            conditionText = "小雨",
+            weatherCode = 61,
+            currentTempC = 19.2,
+            maxTempC = 22.0,
+            minTempC = 16.0,
+            precipProbabilityMax = 80,
+            maxWindKmh = 18.0,
+            humidityPercent = 82,
+            careTips = listOf("今天降水概率较高，出门记得带伞")
+        )
+        val spoken = WeatherAssistant.formatSpokenForecast(sample)
+        assertTrue(spoken.contains("深圳"))
+        assertTrue(spoken.contains("小雨"))
+        assertTrue(spoken.contains("80%"))
+        assertTrue(spoken.contains("16"))
+        assertTrue(spoken.contains("22"))
+        assertFalse(spoken.contains("**"))
     }
 }

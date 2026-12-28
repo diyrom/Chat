@@ -87,7 +87,6 @@ fun SettingsScreen(
     ttsState: TtsUiState,
     hasActiveProviderKey: Boolean,
     geminiProxySummary: String?,
-    hasSiliconFlowProviderKey: Boolean,
     conversationCount: Int,
     videoCount: Int,
     onBack: () -> Unit,
@@ -105,7 +104,6 @@ fun SettingsScreen(
     onTtsToneStyleChange: (String) -> Unit,
     onSaveTtsApiConfig: (baseUrl: String, model: String, voice: String, newKey: String) -> Unit,
     onReuseActiveKeyForTts: () -> Unit,
-    onReuseSiliconFlowForTts: () -> Unit,
     onPreviewVoice: () -> Unit,
     onRetryVoiceAfterResetCooldown: () -> Unit,
     onStopVoice: () -> Unit,
@@ -154,9 +152,9 @@ fun SettingsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .navigationBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                .padding(padding),
+            overscrollEffect = null,
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
@@ -231,7 +229,7 @@ fun SettingsScreen(
                         }
 
                         Text(
-                            text = "本机离线语音容易僵硬。想获得最接近真人的呼吸感与情感语气，推荐选择「Gemini 真人语音」（直接复用你已配置的 Gemini Key），或「开源神经语音」中的硅基流动 CosyVoice2 / 自建 Kokoro、Fish Speech、ChatTTS。",
+                            text = "本机离线语音容易僵硬。想获得最接近真人的呼吸感与情感语气，推荐选择「Gemini 真人语音」（直接复用你已配置的 Gemini Key），或「开源神经语音」（如自建 Kokoro、Fish Speech、ChatTTS 或 OpenAI TTS）。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -330,7 +328,7 @@ fun SettingsScreen(
                                             SelectionContainer {
                                                 Text(
                                                     text = if (isQuotaError) {
-                                                        "原因说明：这不是网络或代理故障！Google 对 preview-tts 语音模型的免费调用额度（RPM/RPD）与普通对话模型分开计算，额度用完后会报 HTTP 429，但对话仍可正常使用。App 已缩短冷却时间（约 45 秒自动恢复）并在失败时秒切本机语音；如需稳定不限流，可改用「开源神经语音」（如硅基流动 CosyVoice2）。"
+                                                        "原因说明：这不是网络或代理故障！Google 对 preview-tts 语音模型的免费调用额度（RPM/RPD）与普通对话模型分开计算，额度用完后会报 HTTP 429，但对话仍可正常使用。App 已缩短冷却时间（约 45 秒自动恢复）并在失败时秒切本机语音；如需稳定不限流，可改用「开源神经语音」或「本机系统语音」。"
                                                     } else {
                                                         "原因说明：若中转服务仅按 OpenAI 文字协议转发 /v1/chat/completions（未透传原生 /v1beta/...:generateContent 或未放行 tts 模型），云端语音会返回失败。可开启代理原生 /v1beta 透传，或切到「开源神经语音」/「本机系统语音」。"
                                                     },
@@ -526,14 +524,6 @@ fun SettingsScreen(
                                                 )
                                             }
                                         }
-                                    }
-                                }
-                                if (hasSiliconFlowProviderKey) {
-                                    OutlinedButton(
-                                        onClick = onReuseSiliconFlowForTts,
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text("一键复用硅基流动 Key 启用 CosyVoice2 真人语音")
                                     }
                                 }
                                 OutlinedTextField(

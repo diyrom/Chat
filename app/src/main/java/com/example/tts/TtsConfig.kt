@@ -84,23 +84,6 @@ data class TtsPreset(
 object TtsPresets {
     val ALL = listOf(
         TtsPreset(
-            id = "siliconflow_cosyvoice",
-            name = "硅基流动 CosyVoice2",
-            baseUrl = "https://api.siliconflow.cn/v1",
-            model = "FunAudioLLM/CosyVoice2-0.5B",
-            voice = "FunAudioLLM/CosyVoice2-0.5B:anna",
-            hint = "开源拟真中文人声，语气自然（注册硅基流动可获免费额度）",
-            voiceOptions = listOf(
-                NamedVoice("FunAudioLLM/CosyVoice2-0.5B:anna", "Anna · 温柔女声"),
-                NamedVoice("FunAudioLLM/CosyVoice2-0.5B:claire", "Claire · 知性女声"),
-                NamedVoice("FunAudioLLM/CosyVoice2-0.5B:bella", "Bella · 活泼女声"),
-                NamedVoice("FunAudioLLM/CosyVoice2-0.5B:diana", "Diana · 欢快女声"),
-                NamedVoice("FunAudioLLM/CosyVoice2-0.5B:alex", "Alex · 沉稳男声"),
-                NamedVoice("FunAudioLLM/CosyVoice2-0.5B:charles", "Charles · 磁性男声"),
-                NamedVoice("FunAudioLLM/CosyVoice2-0.5B:benjamin", "Benjamin · 低沉男声")
-            )
-        ),
-        TtsPreset(
             id = "kokoro_local",
             name = "Kokoro-FastAPI (开源)",
             baseUrl = "http://192.168.1.100:8880/v1",
@@ -148,7 +131,6 @@ object TtsPresets {
         val u = baseUrl.lowercase()
         return ALL.firstOrNull { preset ->
             (preset.model.isNotBlank() && m.contains(preset.model.lowercase().substringBefore("-"))) ||
-                (preset.id == "siliconflow_cosyvoice" && u.contains("siliconflow")) ||
                 (preset.id == "kokoro_local" && (u.contains(":8880") || m.contains("kokoro"))) ||
                 (preset.id == "openai_tts" && u.contains("openai.com"))
         }

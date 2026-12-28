@@ -1585,15 +1585,6 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         return _uiState.value.providers.firstOrNull { it.id == topId }
     }
 
-    fun findSiliconFlowProviderForTts(): ProviderConfig? {
-        return _uiState.value.providers.firstOrNull { p ->
-            p.apiKey.isNotBlank() && (
-                p.baseUrl.contains("siliconflow", ignoreCase = true) ||
-                    p.name.contains("硅基", ignoreCase = true)
-                )
-        }
-    }
-
     fun speakMessage(messageId: String, text: String) {
         val prefs = _uiState.value.preferences
         val ttsKey = keyVault.getKey(TTS_KEY_ID)
@@ -1664,11 +1655,17 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun executeAppCommand(prompt: String, command: AppCommand) {
+        val reply = applyAppCommand(command)
+        replyLocallyAsWanyang(prompt, reply, autoSpeak = false)
+    }
+
+    private fun applyAppCommand(command: AppCommand): String {
         val state = _uiState.value
         val providers = state.providers
         val providerNames = providers.associate { it.id to it.name }
 
-        when (command) {
+        return when (command) {
+            is AppCommand.ShowSupportedCommands -> AppControlAgent.SUPPORTED_COMMANDS_SUMMARY
             is AppCommand.DisableBelowVersion -> {
                 val matches = mutableListOf<Pair<String, String>>()
                 providers.forEach { p ->
@@ -1684,27 +1681,20 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 if (matches.isEmpty()) {
-                    replyLocallyAsWanyang(
-                        prompt,
-                        "已在当前已加载的模型中检查，没有找到版本低于 ${command.family} ${command.maxVersionExclusive} 的模型。你可以先在「接口管理」里重新拉取模型列表后再说一次。",
-                        autoSpeak = false
-                    )
-                    return
+                    "已在当前已加载的模型中检查，没有找到版本低于 ${command.family} ${command.maxVersionExclusive} 的模型。你可以先在「接口管理」里重新拉取模型列表后再说一次。"
+                } else {
+                    healthManager.disableModels(matches, "用户指令禁用（低于 ${command.family} ${command.maxVersionExclusive}）")
+                    val disabledKeys = matches.map { ModelHealthManager.makeKey(it.first, it.second) }.toSet()
+                    callSessionFailedKeys.addAll(disabledKeys)
+                    lastSuccessfulByConversation.entries.removeIf { (_, pair) ->
+                        ModelHealthManager.makeKey(pair.first, pair.second) in disabledKeys
+                    }
+                    val preview = matches.take(20).joinToString("\n") { (pid, m) ->
+                        "• ${providerNames[pid] ?: "接口"} · `$m`"
+                    }
+                    val extra = if (matches.size > 20) "\n… 等共 ${matches.size} 个模型" else ""
+                    "已手动禁用 **${matches.size}** 个低于 `${command.family} ${command.maxVersionExclusive}` 的模型（万阳路由与自动复检都会完全跳过它们）：\n\n$preview$extra\n\n以后想恢复，可在「模型健康与小黑屋」点击恢复，或直接跟我说「恢复 ${command.family}」。"
                 }
-                healthManager.disableModels(matches, "用户指令禁用（低于 ${command.family} ${command.maxVersionExclusive}）")
-                val disabledKeys = matches.map { ModelHealthManager.makeKey(it.first, it.second) }.toSet()
-                lastSuccessfulByConversation.entries.removeIf { (_, pair) ->
-                    ModelHealthManager.makeKey(pair.first, pair.second) in disabledKeys
-                }
-                val preview = matches.take(20).joinToString("\n") { (pid, m) ->
-                    "• ${providerNames[pid] ?: "接口"} · `$m`"
-                }
-                val extra = if (matches.size > 20) "\n… 等共 ${matches.size} 个模型" else ""
-                replyLocallyAsWanyang(
-                    prompt,
-                    "已永久禁用 **${matches.size}** 个低于 `${command.family} ${command.maxVersionExclusive}` 的模型（万阳路由与自动复检都会完全跳过它们）：\n\n$preview$extra\n\n以后想恢复，可在「模型健康与小黑屋」点击恢复，或直接跟我说「恢复 ${command.family}」。",
-                    autoSpeak = false
-                )
             }
             is AppCommand.DisableModelsByQuery -> {
                 val q = command.query.trim().lowercase()
@@ -1721,26 +1711,19 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 if (matches.isEmpty()) {
-                    replyLocallyAsWanyang(
-                        prompt,
-                        "当前已添加的接口模型里没找到包含「${command.query}」的模型。你可以输入更精确的模型名（例如 `gemini-2.0-flash`）。",
-                        autoSpeak = false
-                    )
-                    return
+                    "当前已添加的接口模型里没找到包含「${command.query}」的模型。你可以输入更精确的模型名（例如 `gemini-2.0-flash`）。"
+                } else {
+                    healthManager.disableModels(matches, "用户指令手动禁用")
+                    val disabledKeys = matches.map { ModelHealthManager.makeKey(it.first, it.second) }.toSet()
+                    callSessionFailedKeys.addAll(disabledKeys)
+                    lastSuccessfulByConversation.entries.removeIf { (_, pair) ->
+                        ModelHealthManager.makeKey(pair.first, pair.second) in disabledKeys
+                    }
+                    val preview = matches.take(20).joinToString("\n") { (pid, m) ->
+                        "• ${providerNames[pid] ?: "接口"} · `$m`"
+                    }
+                    "已手动禁用 **${matches.size}** 个匹配「${command.query}」的模型：\n\n$preview\n\n以后不会再调用或自动复检这些模型，随时可说「恢复 ${command.query}」解除。"
                 }
-                healthManager.disableModels(matches, "用户指令永久禁用")
-                val disabledKeys = matches.map { ModelHealthManager.makeKey(it.first, it.second) }.toSet()
-                lastSuccessfulByConversation.entries.removeIf { (_, pair) ->
-                    ModelHealthManager.makeKey(pair.first, pair.second) in disabledKeys
-                }
-                val preview = matches.take(20).joinToString("\n") { (pid, m) ->
-                    "• ${providerNames[pid] ?: "接口"} · `$m`"
-                }
-                replyLocallyAsWanyang(
-                    prompt,
-                    "已永久禁用 **${matches.size}** 个匹配「${command.query}」的模型：\n\n$preview\n\n以后不会再调用或自动复检这些模型，随时可说「恢复 ${command.query}」解除。",
-                    autoSpeak = false
-                )
             }
             is AppCommand.EnableModelsByQuery -> {
                 val q = command.query.trim().lowercase()
@@ -1748,72 +1731,87 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     it.model.lowercase().contains(q)
                 }
                 if (targets.isEmpty()) {
-                    replyLocallyAsWanyang(prompt, "小黑屋或禁用列表里没有找到包含「${command.query}」的模型。", autoSpeak = false)
-                    return
+                    "小黑屋或禁用列表里没有找到包含「${command.query}」的模型。"
+                } else {
+                    targets.forEach {
+                        healthManager.releaseModel(it.key)
+                        callSessionFailedKeys.remove(it.key)
+                    }
+                    val preview = targets.take(20).joinToString("\n") { "• `${it.model}`" }
+                    "已恢复启用 **${targets.size}** 个模型：\n\n$preview"
                 }
-                targets.forEach { healthManager.releaseModel(it.key) }
-                val preview = targets.take(20).joinToString("\n") { "• `${it.model}`" }
-                replyLocallyAsWanyang(
-                    prompt,
-                    "已恢复启用 **${targets.size}** 个模型：\n\n$preview",
-                    autoSpeak = false
-                )
             }
             is AppCommand.EnableAllModels -> {
                 val count = healthManager.records.value.size
                 healthManager.releaseAll()
-                replyLocallyAsWanyang(
-                    prompt,
-                    if (count > 0) "已将小黑屋与禁用列表中的全部 **$count** 个模型恢复启用。" else "当前没有任何被冷冻或禁用的模型。",
-                    autoSpeak = false
-                )
+                callSessionFailedKeys.clear()
+                if (count > 0) "已将小黑屋与禁用列表中的全部 **$count** 个模型恢复启用。" else "当前没有任何被冷冻或禁用的模型。"
             }
             is AppCommand.ShowDisabledModels -> {
                 val all = healthManager.records.value.values
                 if (all.isEmpty()) {
-                    replyLocallyAsWanyang(prompt, "当前所有模型都正常可用，没有被冷冻、关小黑屋或永久禁用的模型。", autoSpeak = false)
-                    return
+                    "当前所有模型都正常可用，没有被冷冻、今日停用或手动禁用的模型。"
+                } else {
+                    val now = System.currentTimeMillis()
+                    val disabled = all.filter { it.status(now) == ModelHealthStatus.DISABLED }
+                    val others = all.filter { it.status(now) != ModelHealthStatus.DISABLED }
+                    buildString {
+                        if (disabled.isNotEmpty()) {
+                            append("**手动禁用（${disabled.size} 个）**\n")
+                            disabled.take(25).forEach {
+                                append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（${it.lastError}）\n")
+                            }
+                            if (disabled.size > 25) append("… 还有 ${disabled.size - 25} 个\n")
+                        }
+                        if (others.isNotEmpty()) {
+                            if (isNotEmpty()) append("\n")
+                            append("**冷冻 / 今日停用 / 待复测（${others.size} 个）**\n")
+                            others.take(15).forEach {
+                                append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（${it.status(now).label} · 今日 ${it.effectiveDailySlots(now)}/3 · 累计 ${it.failureCount} 次）\n")
+                            }
+                        }
+                    }.trim()
                 }
-                val now = System.currentTimeMillis()
-                val disabled = all.filter { it.status(now) == ModelHealthStatus.DISABLED }
-                val others = all.filter { it.status(now) != ModelHealthStatus.DISABLED }
-                val msg = buildString {
-                    if (disabled.isNotEmpty()) {
-                        append("**手动禁用（${disabled.size} 个）**\n")
-                        disabled.take(25).forEach {
-                            append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（${it.lastError}）\n")
-                        }
-                        if (disabled.size > 25) append("… 还有 ${disabled.size - 25} 个\n")
-                    }
-                    if (others.isNotEmpty()) {
-                        if (isNotEmpty()) append("\n")
-                        append("**冷冻 / 今日停用 / 待复测（${others.size} 个）**\n")
-                        others.take(15).forEach {
-                            append("• ${providerNames[it.providerId] ?: "接口"} · `${it.model}`（${it.status(now).label} · 今日 ${it.effectiveDailySlots(now)}/3 · 累计 ${it.failureCount} 次）\n")
-                        }
-                    }
-                }.trim()
-                replyLocallyAsWanyang(prompt, msg, autoSpeak = false)
             }
             is AppCommand.SetAutoRoute -> {
                 toggleAutoRoute(command.enabled)
-                replyLocallyAsWanyang(prompt, "已为你${if (command.enabled) "开启" else "关闭"}「万阳智能路由」。", autoSpeak = false)
+                "已为你${if (command.enabled) "开启" else "关闭"}「万阳智能路由」。"
             }
             is AppCommand.SetStreaming -> {
                 updateStreamingEnabled(command.enabled)
-                replyLocallyAsWanyang(prompt, "已为你${if (command.enabled) "开启" else "关闭"}流式输出。", autoSpeak = false)
+                "已为你${if (command.enabled) "开启" else "关闭"}流式输出。"
             }
             is AppCommand.SetShowReasoning -> {
                 updateShowReasoning(command.enabled)
-                replyLocallyAsWanyang(prompt, "已设置为${if (command.enabled) "显示" else "隐藏"}思考过程。", autoSpeak = false)
+                "已设置为${if (command.enabled) "显示" else "隐藏"}思考过程。"
             }
             is AppCommand.SetTtsAutoRead -> {
                 updateTtsAutoRead(command.enabled)
-                replyLocallyAsWanyang(prompt, "已为你${if (command.enabled) "开启" else "关闭"}自动语音播报。", autoSpeak = false)
+                "已为你${if (command.enabled) "开启" else "关闭"}自动语音播报。"
             }
             is AppCommand.SetTtsSkipCode -> {
                 updateTtsSkipCode(command.skip)
-                replyLocallyAsWanyang(prompt, "已设置为语音播报时${if (command.skip) "跳过" else "保留"}代码块。", autoSpeak = false)
+                "已设置为语音播报时${if (command.skip) "跳过" else "保留"}代码块。"
+            }
+            is AppCommand.SetTtsSpeechRate -> {
+                updateTtsRate(command.rate)
+                "已将播报语速设为 ${String.format("%.2f", command.rate)} 倍。"
+            }
+            is AppCommand.SetTtsPitch -> {
+                updateTtsPitch(command.pitch)
+                "已将播报音调设为 ${String.format("%.2f", command.pitch)}。"
+            }
+            is AppCommand.SetTtsEngine -> {
+                updateTtsEngine(command.engine)
+                "已将语音播报切换为「${command.engine.displayName}」。"
+            }
+            is AppCommand.SetSttMode -> {
+                updateSttMode(command.mode)
+                "已将语音识别切换为「${command.mode.label}」。"
+            }
+            is AppCommand.SetSystemPrompt -> {
+                updateGlobalSystemPrompt(command.prompt)
+                "已更新全局系统提示词为：「${command.prompt.take(40)}${if (command.prompt.length > 40) "…" else ""}」。"
             }
             is AppCommand.SetTheme -> {
                 updateThemeMode(command.mode)
@@ -1822,12 +1820,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     ThemeMode.LIGHT -> "浅色模式"
                     ThemeMode.SYSTEM -> "跟随系统"
                 }
-                replyLocallyAsWanyang(prompt, "已切换为「$label」。", autoSpeak = false)
+                "已切换为「$label」。"
             }
             is AppCommand.SetRecheckHours -> {
                 updateRecheckHours(command.hours)
                 val label = RecheckInterval.fromHours(command.hours).label
-                replyLocallyAsWanyang(prompt, "已将小黑屋自动复检周期设为「$label」（已永久禁用的模型不会自动复检）。", autoSpeak = false)
+                "已将小黑屋自动复检周期设为「$label」（手动禁用的模型不会自动复检）。"
             }
         }
     }
@@ -1964,26 +1962,6 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun reuseSiliconFlowForTts() {
-        val sf = findSiliconFlowProviderForTts()
-        if (sf == null) {
-            showToast("未检测到硅基流动接口，请手动填写 Key")
-            return
-        }
-        val preset = TtsPresets.ALL.first { it.id == "siliconflow_cosyvoice" }
-        viewModelScope.launch {
-            keyVault.saveKey(TTS_KEY_ID, sf.apiKey)
-            repository.preferencesStore.setTtsEngine(TtsEngineType.OPENAI_COMPATIBLE)
-            repository.preferencesStore.setTtsApiConfig(
-                baseUrl = preset.baseUrl,
-                model = preset.model,
-                voice = preset.voice,
-                keyHint = maskApiKey(sf.apiKey)
-            )
-            showToast("已一键启用硅基流动 CosyVoice2 真人语音")
-        }
-    }
-
     fun reuseActiveProviderKeyForTts() {
         val active = _uiState.value.activeProvider
         if (active == null || active.apiKey.isBlank()) {
@@ -2095,6 +2073,69 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         onStatusUpdate: (String) -> Unit
     ): Pair<String, String> {
         val needsVision = imageFile != null
+
+        // Handle app self-control commands and live weather queries locally inside voice/video calls too
+        if (!isAutoScan) {
+            val appCmd = AppControlAgent.detectCommand(userPrompt)
+            if (appCmd != null) {
+                val reply = applyAppCommand(appCmd)
+                val spoken = reply.replace(Regex("[*`#•]"), "").trim()
+                val convId = ensureConversation(
+                    titleHint = if (needsVision) "实时视频识别通话" else "实时语音通话",
+                    providerId = _uiState.value.activeProvider?.id ?: "wanyang_control",
+                    modelName = "${WanyangIdentity.NAME}·自控"
+                )
+                val now = System.currentTimeMillis()
+                repository.upsertMessage(
+                    MessageEntity(UUID.randomUUID().toString(), convId, "user", userPrompt, timestamp = now)
+                )
+                repository.upsertMessage(
+                    MessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = convId,
+                        role = "assistant",
+                        content = reply,
+                        modelUsed = "${WanyangIdentity.NAME}·本地自控",
+                        timestamp = now + 1
+                    )
+                )
+                return spoken to "${WanyangIdentity.NAME} · 本地自控"
+            }
+
+            val weatherIntent = WeatherAssistant.detectWeatherIntent(userPrompt)
+            if (weatherIntent != null) {
+                onStatusUpdate("正在联网查询实时天气…")
+                val weatherRes = WeatherAssistant.queryWeather(getApplication(), weatherIntent)
+                val (spokenReply, fullMarkdown) = when (weatherRes) {
+                    is WeatherResult.Success ->
+                        WeatherAssistant.formatSpokenForecast(weatherRes.forecast) to weatherRes.formattedMessage
+                    is WeatherResult.Error ->
+                        weatherRes.message to weatherRes.message
+                }
+                val convId = ensureConversation(
+                    titleHint = "天气：${weatherIntent.placeName ?: "当前位置"}",
+                    providerId = _uiState.value.activeProvider?.id ?: "wanyang_weather",
+                    modelName = "${WanyangIdentity.NAME}·天气"
+                )
+                val now = System.currentTimeMillis()
+                repository.upsertMessage(
+                    MessageEntity(UUID.randomUUID().toString(), convId, "user", userPrompt, timestamp = now)
+                )
+                repository.upsertMessage(
+                    MessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        conversationId = convId,
+                        role = "assistant",
+                        content = fullMarkdown,
+                        modelUsed = "${WanyangIdentity.NAME}·实时天气",
+                        isError = weatherRes is WeatherResult.Error,
+                        timestamp = now + 1
+                    )
+                )
+                return spokenReply to "${WanyangIdentity.NAME} · 实时天气"
+            }
+        }
+
         val candidates = resolveCallCandidates(needsVision = needsVision)
         val first = candidates.firstOrNull()
         if (first == null) {

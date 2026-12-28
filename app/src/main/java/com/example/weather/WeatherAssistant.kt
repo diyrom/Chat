@@ -87,9 +87,12 @@ object WanyangIdentity {
 object WeatherAssistant {
     private val WEATHER_KEYWORDS = listOf(
         "天气预报", "天气", "气温", "温度", "多少度", "下雨", "下雪", "台风",
-        "雷阵雨", "晴天", "阴天", "冷不冷", "热不热", "冷吗", "热吗", "刮风",
-        "大风", "风大", "带伞", "有雨", "降雪", "降温", "升温", "湿度", "雾霾",
-        "穿什么", "weather", "forecast", "rain"
+        "雷阵雨", "晴天", "阴天", "多云", "转晴", "阴晴", "冷不冷", "热不热",
+        "冷吗", "热吗", "刮风", "大风", "风大", "风力", "风速", "带伞",
+        "有雨", "有没有雨", "雨吗", "降水", "降雨", "阵雨", "小雨", "中雨",
+        "大雨", "暴雨", "雷雨", "毛毛雨", "雨夹雪", "降雪", "降温", "升温",
+        "湿度", "雾霾", "空气质量", "pm2.5", "紫外线", "能见度", "体感温度",
+        "最高温", "最低温", "穿什么", "weather", "forecast", "rain"
     )
 
     private val BROADCAST_KEYWORDS = listOf("播报", "读一下", "念一下", "语音", "告诉我")
@@ -136,7 +139,7 @@ object WeatherAssistant {
         today: LocalDate = LocalDate.now()
     ): WeatherIntent? {
         val trimmed = rawPrompt.trim()
-        if (trimmed.isEmpty() || trimmed.length > 60) return null
+        if (trimmed.isEmpty() || trimmed.length > 120) return null
         val lower = trimmed.lowercase()
 
         // Avoid hijacking pure coding/writing prompts about weather apps
@@ -965,4 +968,14 @@ object WeatherAssistant {
             append("- $tip\n")
         }
     }.trim()
+
+    fun formatSpokenForecast(f: WeatherForecast): String = buildString {
+        append("${f.locationName}${f.dateLabel}${f.conditionText}，")
+        if (f.currentTempC != null) {
+            append("当前气温 ${f.currentTempC.roundToInt()} 度，")
+        }
+        append("全天 ${f.minTempC.roundToInt()} 到 ${f.maxTempC.roundToInt()} 度，")
+        append("降水概率 ${f.precipProbabilityMax}%。")
+        f.careTips.firstOrNull()?.let { append(it) }
+    }
 }

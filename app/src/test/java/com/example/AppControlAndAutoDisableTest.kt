@@ -10,6 +10,8 @@ import com.example.routing.HealthPersistence
 import com.example.routing.ModelHealthManager
 import com.example.routing.ModelHealthStatus
 import com.example.routing.RouteTaskType
+import com.example.speech.SttMode
+import com.example.tts.TtsEngineType
 import com.example.ui.theme.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -176,5 +178,49 @@ class AppControlAndAutoDisableTest {
         assertNull(AppControlAgent.detectCommand("怎么把模型关小黑屋？"))
         assertNull(AppControlAgent.detectCommand("能不能帮我介绍一下 gemini 2.5"))
         assertNotNull(AppControlAgent.detectCommand("把万阳路由关掉"))
+    }
+
+    @Test
+    fun parsesPoliteSpeechEngineAndPromptCommands() {
+        assertEquals(
+            AppCommand.SetTheme(ThemeMode.LIGHT),
+            AppControlAgent.detectCommand("能不能帮我把浅色模式打开？")
+        )
+        assertEquals(
+            AppCommand.SetTtsAutoRead(false),
+            AppControlAgent.detectCommand("帮我关闭自动播报好吗")
+        )
+        assertEquals(
+            AppCommand.SetTtsSpeechRate(0.85f),
+            AppControlAgent.detectCommand("语速调慢一点")
+        )
+        assertEquals(
+            AppCommand.SetTtsSpeechRate(1.2f),
+            AppControlAgent.detectCommand("把语速设为1.2")
+        )
+        assertEquals(
+            AppCommand.SetTtsPitch(0.9f),
+            AppControlAgent.detectCommand("音调低一点")
+        )
+        assertEquals(
+            AppCommand.SetTtsEngine(TtsEngineType.ANDROID_ENHANCED),
+            AppControlAgent.detectCommand("切换本机语音播报")
+        )
+        assertEquals(
+            AppCommand.SetSttMode(SttMode.SHERPA_LOCAL),
+            AppControlAgent.detectCommand("语音识别切换到本地离线")
+        )
+        assertEquals(
+            AppCommand.SetSttMode(SttMode.SYSTEM_NATIVE),
+            AppControlAgent.detectCommand("语音识别切换到系统语音")
+        )
+        assertEquals(
+            AppCommand.ShowSupportedCommands,
+            AppControlAgent.detectCommand("你能控制哪些参数")
+        )
+        assertEquals(
+            AppCommand.SetSystemPrompt("请用简洁中文回答"),
+            AppControlAgent.detectCommand("把系统提示词改成：请用简洁中文回答")
+        )
     }
 }
