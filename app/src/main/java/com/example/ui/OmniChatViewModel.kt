@@ -2023,6 +2023,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     // Live Voice & Video Call Actions
     fun startLiveCall(mode: LiveCallMode) {
         callSessionFailedKeys.clear()
+        authFailedProviderIds.clear()
         val candidates = resolveCallCandidates(needsVision = mode == LiveCallMode.VIDEO_CALL)
         val first = candidates.firstOrNull()
         if (first == null) {
@@ -2047,18 +2048,32 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
 
         val taskType = if (needsVision) RouteTaskType.VISION else RouteTaskType.GENERAL_CHAT
-        val ranked = AutoModelRouter.rankCandidates(
+        var ranked = AutoModelRouter.rankCandidates(
             taskType = taskType,
             providers = state.providers,
             activeProviderId = active?.id,
             healthRecords = healthManager.records.value,
             excludedKeys = callSessionFailedKeys,
             excludedProviderIds = authFailedProviderIds,
-            maxCount = 24,
+            maxCount = 40,
             preferredProviderId = preferredPair?.first,
             preferredModel = preferredPair?.second,
             stickinessBonus = 30
         )
+        if (ranked.isEmpty() && authFailedProviderIds.isNotEmpty()) {
+            ranked = AutoModelRouter.rankCandidates(
+                taskType = taskType,
+                providers = state.providers,
+                activeProviderId = active?.id,
+                healthRecords = healthManager.records.value,
+                excludedKeys = callSessionFailedKeys,
+                excludedProviderIds = emptySet(),
+                maxCount = 40,
+                preferredProviderId = preferredPair?.first,
+                preferredModel = preferredPair?.second,
+                stickinessBonus = 30
+            )
+        }
         if (needsVision) {
             val visionOnly = ranked.filter { AutoModelRouter.isVisionCapable(it.model) }
             if (visionOnly.isNotEmpty()) return visionOnly

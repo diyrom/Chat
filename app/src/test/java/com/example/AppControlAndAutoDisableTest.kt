@@ -223,4 +223,16 @@ class AppControlAndAutoDisableTest {
             AppControlAgent.detectCommand("把系统提示词改成：请用简洁中文回答")
         )
     }
+
+    @Test
+    fun rateLimit429NeverTriggersProviderWideBillingLockout() {
+        assertFalse(AutoModelRouter.isBillingError("请求过于频繁或配额已满 (429)：You exceeded your current quota"))
+        assertFalse(AutoModelRouter.isProviderWideError("请求过于频繁或配额已满 (429)：You exceeded your current quota"))
+        assertFalse(AutoModelRouter.isBillingError("请求过于频繁或余额不足 (429)：You exceeded your current quota"))
+        assertFalse(AutoModelRouter.isProviderWideError("请求过于频繁或余额不足 (429)：You exceeded your current quota"))
+        assertTrue(AutoModelRouter.isBillingError("账户余额或免费推理额度不足 (402)"))
+        assertTrue(AutoModelRouter.isProviderWideError("账户余额或免费推理额度不足 (402)"))
+        assertTrue(AutoModelRouter.isProviderWideError("API Key 无效或未授权 (401)"))
+        assertEquals("长期", ModelHealthManager.formatDurationCompact(Long.MAX_VALUE))
+    }
 }

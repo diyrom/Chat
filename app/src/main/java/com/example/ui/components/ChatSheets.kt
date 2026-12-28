@@ -749,8 +749,12 @@ fun ModelSwitcherSheet(
                                                 ModelHealthStatus.COOLDOWN -> StatusAmber
                                                 else -> MaterialTheme.colorScheme.primary
                                             }
-                                            val pillText = if (healthStatus == ModelHealthStatus.DUE_RECHECK) "待复检"
-                                            else "${healthStatus.label}${ModelHealthManager.formatDurationCompact(healthRec.remainingMs(nowMs))}"
+                                            val pillText = when (healthStatus) {
+                                                ModelHealthStatus.DISABLED -> "手动禁用"
+                                                ModelHealthStatus.DUE_RECHECK -> "待复测"
+                                                ModelHealthStatus.DAILY_PAUSED -> "今日停用·明日复测"
+                                                else -> "${healthStatus.label}${ModelHealthManager.formatDurationCompact(healthRec.remainingMs(nowMs))}"
+                                            }
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
                                                 color = pillColor.copy(alpha = 0.16f)

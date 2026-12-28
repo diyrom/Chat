@@ -457,6 +457,7 @@ class ModelHealthManager(
         }
 
         fun formatDurationCompact(ms: Long): String {
+            if (ms == Long.MAX_VALUE || ms >= 3650L * DAY_MS) return "长期"
             if (ms <= 0L) return "已到期"
             val totalMinutes = (ms / MINUTE_MS).coerceAtLeast(1L)
             val days = totalMinutes / (60 * 24)

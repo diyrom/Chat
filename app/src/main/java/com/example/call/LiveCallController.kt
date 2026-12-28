@@ -10,6 +10,7 @@ import com.example.speech.SttEngineCoordinator
 import com.example.speech.SttMode
 import com.example.speech.SttTranscribeResult
 import com.example.speech.VoiceLanguageMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,6 +102,8 @@ class LiveCallController(
     private val latestFrameLock = Any()
     private var latestFrameFile: File? = null
     private var lastAutoScanAt: Long = 0L
+    @Volatile
+    private var userCurrentlySpeaking: Boolean = false
 
     fun updateLatestCameraFrame(jpegBytes: ByteArray) {
         if (_state.value.isFrameFrozen || jpegBytes.isEmpty()) return
@@ -123,19 +126,16 @@ class LiveCallController(
             isActive = true,
             mode = mode,
             phase = LiveCallPhase.LISTENING,
-            autoVisionScan = mode == LiveCallMode.VIDEO_CALL,
+            autoVisionScan = false,
             activeVisionModelLabel = visionModelLabel,
             statusDetail = if (mode == LiveCallMode.VIDEO_CALL) {
-                "已开启实时视频识物，对着物体说话或打开自动识别"
+                "视频通话已接通，直接说话即可结合画面解答（或点立即识别）"
             } else {
                 "语音电话已接通，请直接说话…"
             }
         )
         startDurationTimer()
         startVadLoop()
-        if (mode == LiveCallMode.VIDEO_CALL) {
-            startAutoVisionLoop()
-        }
     }
 
     fun switchMode(mode: LiveCallMode) {
@@ -151,9 +151,9 @@ class LiveCallController(
                 }
             )
         }
-        if (mode == LiveCallMode.VIDEO_CALL) {
+        if (mode == LiveCallMode.VIDEO_CALL && _state.value.autoVisionScan) {
             startAutoVisionLoop()
-        } else {
+        } else if (mode != LiveCallMode.VIDEO_CALL) {
             autoScanJob?.cancel()
             autoScanJob = null
         }
@@ -219,7 +219,7 @@ class LiveCallController(
         }
         processTurn(
             userPrompt = "请帮我识别当前镜头画面里的物种、物品或问题，并给出清晰实用的解决方案或建议。",
-            displayPrompt = "识别当前镜头画面",
+            displayPrompt = "",
             frameFile = frameCopy,
             isAutoScan = true
         )
@@ -291,15 +291,16 @@ class LiveCallController(
                 val now = System.currentTimeMillis()
                 if (st.autoVisionScan &&
                     st.phase == LiveCallPhase.LISTENING &&
+                    !userCurrentlySpeaking &&
                     !isTtsBusyProvider() &&
-                    (now - lastAutoScanAt) >= 9500L
+                    (now - lastAutoScanAt) >= 10_000L
                 ) {
                     val frame = snapshotCurrentFrameCopy()
                     if (frame != null) {
                         lastAutoScanAt = now
                         processTurn(
                             userPrompt = "你正在实时视频通话中。请用 2 到 3 句口语简明识别画面最核心的物种、物体或异常情况，并给出一条直接可行的解决方案或注意事项；如果画面模糊或无明显目标请简短提示对准物体。",
-                            displayPrompt = "自动镜头识别",
+                            displayPrompt = "",
                             frameFile = frame,
                             isAutoScan = true
                         )
@@ -323,6 +324,14 @@ class LiveCallController(
 
         val recorder = runCatching {
             AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        }.getOrNull() ?: runCatching {
+            AudioRecord(
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
@@ -331,7 +340,7 @@ class LiveCallController(
             )
         }.getOrNull() ?: runCatching {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -367,6 +376,7 @@ class LiveCallController(
                         preRoll.clear()
                         speechChunks.clear()
                         inSpeech = false
+                        userCurrentlySpeaking = false
                         voicedChunks = 0
                         _state.update { it.copy(rmsDb = 0f) }
                         continue
@@ -380,8 +390,9 @@ class LiveCallController(
                     if (!inSpeech) {
                         if (preRoll.size >= 6) preRoll.removeFirst()
                         preRoll.addLast(chunk)
-                        if (rms >= 5.2f) {
+                        if (rms >= 4.2f) {
                             inSpeech = true
+                            userCurrentlySpeaking = true
                             speechStartAt = now
                             lastVoiceAt = now
                             voicedChunks = 1
@@ -392,7 +403,7 @@ class LiveCallController(
                         }
                     } else {
                         speechChunks.add(chunk)
-                        if (rms >= 3.6f) {
+                        if (rms >= 3.4f) {
                             lastVoiceAt = now
                             voicedChunks++
                         }
@@ -404,6 +415,7 @@ class LiveCallController(
                             val captured = if (hasEnoughSpeech) SttAudioUtils.combineChunks(speechChunks) else ShortArray(0)
                             speechChunks.clear()
                             inSpeech = false
+                            userCurrentlySpeaking = false
                             voicedChunks = 0
                             if (hasEnoughSpeech && captured.isNotEmpty()) {
                                 withContext(Dispatchers.Main) {
@@ -417,6 +429,7 @@ class LiveCallController(
                 }
             } catch (_: Exception) {
             } finally {
+                userCurrentlySpeaking = false
                 runCatching {
                     if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
                     recorder.release()
@@ -465,6 +478,7 @@ class LiveCallController(
                             errorNotice = if (sttResult.suggestDownloadSherpa) sttResult.message else null
                         )
                     }
+                    if (!_state.value.isMuted) startVadLoop()
                 }
                 is SttTranscribeResult.Success -> {
                     val userText = sttResult.text
@@ -507,30 +521,40 @@ class LiveCallController(
         frameFile: File?,
         isAutoScan: Boolean
     ) {
-        val userTurn = LiveCallTurn(
-            id = "u_${System.currentTimeMillis()}",
-            role = "user",
-            text = displayPrompt,
-            visionTag = if (frameFile != null) "附带实时镜头画面" else ""
-        )
+        val showUserLine = !isAutoScan && displayPrompt.isNotBlank()
+        val userTurn = if (showUserLine) {
+            LiveCallTurn(
+                id = "u_${System.currentTimeMillis()}",
+                role = "user",
+                text = displayPrompt,
+                visionTag = if (frameFile != null) "附带实时镜头画面" else ""
+            )
+        } else null
         _state.update {
             it.copy(
                 phase = LiveCallPhase.THINKING,
-                liveUserSubtitle = displayPrompt,
+                liveUserSubtitle = if (showUserLine) displayPrompt else "",
                 liveAiSubtitle = "",
-                statusDetail = if (frameFile != null) "正在结合镜头画面识别解答…" else "万阳正在思考回复…",
-                turns = (it.turns + userTurn).takeLast(20)
+                statusDetail = when {
+                    isAutoScan -> "正在自动识别当前画面…"
+                    frameFile != null -> "正在结合镜头画面识别解答…"
+                    else -> "万阳正在思考回复…"
+                },
+                turns = if (userTurn != null) (it.turns + userTurn).takeLast(20) else it.turns
             )
         }
 
         turnJob = scope.launch {
-            val (replyText, modelUsedLabel) = runCatching {
+            val (replyText, modelUsedLabel) = try {
                 onSendTurnToAi(userPrompt, frameFile, isAutoScan) { statusMsg ->
                     if (_state.value.isActive && _state.value.phase == LiveCallPhase.THINKING) {
                         _state.update { it.copy(statusDetail = statusMsg) }
                     }
                 }
-            }.getOrElse { e ->
+            } catch (ce: CancellationException) {
+                frameFile?.delete()
+                throw ce
+            } catch (e: Exception) {
                 "抱歉，刚才是网络波动：${e.message ?: "请求失败"}" to ""
             }
             frameFile?.delete()
@@ -552,6 +576,10 @@ class LiveCallController(
                 )
             }
             onSpeakReply(aiTurnId, replyText)
+            delay(900L)
+            if (_state.value.isActive && _state.value.phase == LiveCallPhase.SPEAKING && !isTtsBusyProvider()) {
+                notifyTtsPlaybackFinished()
+            }
         }
     }
 

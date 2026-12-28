@@ -544,14 +544,17 @@ object AutoModelRouter {
 
     fun isBillingError(errorMessage: String): Boolean {
         val m = errorMessage.lowercase()
+        // Per-model rate limits / quotas (429) must NEVER blacklist an entire multi-model API key.
+        if (m.contains("429") || m.contains("rate limit") || m.contains("请求过于频繁") || m.contains("配额已满")) {
+            return false
+        }
         return HTTP_402_REGEX.containsMatchIn(m) ||
             m.contains("payment required") ||
-            m.contains("insufficient_quota") ||
             m.contains("insufficient credits") ||
             m.contains("monthly included credits") ||
-            m.contains("余额不足") ||
-            m.contains("额度不足") ||
-            m.contains("免费额度")
+            m.contains("账户余额") ||
+            m.contains("欠费") ||
+            m.contains("免费推理额度不足")
     }
 
     fun isProviderWideError(errorMessage: String): Boolean =
