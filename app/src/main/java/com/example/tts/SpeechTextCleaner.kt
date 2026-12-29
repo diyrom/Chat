@@ -81,6 +81,9 @@ object SpeechTextCleaner {
         text = NUMBERED_LIST_REGEX.replace(text, "")
         text = EMPHASIS_REGEX.replace(text, "")
 
+        // Normalize temperatures, percentages, ranges, and weather units BEFORE stripping symbols
+        text = normalizeSpokenUnits(text)
+
         // Remove emojis and decorative / spoken-unfriendly symbols
         text = EMOJI_AND_MISC_REGEX.replace(text, " ")
         text = text.replace("—", "，").replace("–", "，").replace("...", "。").replace("……", "。")
@@ -93,6 +96,57 @@ object SpeechTextCleaner {
         text = MULTI_SPACE_REGEX.replace(text, " ")
         text = text.replace(Regex(" *\\n+ *"), "\n")
         return text.trim()
+    }
+
+    /**
+     * Converts scientific/weather symbols into natural spoken Chinese before punctuation stripping:
+     * - "18°C ~ 26°C" -> "18到26度", "-5°C" -> "零下5度", "25℃" -> "25度"
+     * - "80%" -> "百分之80", "30%~60%" -> "百分之30到60"
+     * - "12 km/h" -> "每小时12公里", "5 mm" -> "5毫米"
+     */
+    fun normalizeSpokenUnits(input: String): String {
+        var text = input
+        // Temperature range: e.g. 18°C ~ 26°C, -3~5℃, 18°C-26°C
+        text = Regex("(-?\\d+(?:\\.\\d+)?)\\s*(?:°\\s*[Cc]|℃)?\\s*(?:~|～|—|–|至|到|\\s-\\s)\\s*(-?\\d+(?:\\.\\d+)?)\\s*(?:°\\s*[Cc]|℃)")
+            .replace(text) { m ->
+                "${spokenNumberWithSign(m.groupValues[1])}到${spokenNumberWithSign(m.groupValues[2])}度"
+            }
+        // Single temperature: -5°C / 25℃ / 25 °C
+        text = Regex("(-?\\d+(?:\\.\\d+)?)\\s*(?:°\\s*[Cc]|℃)")
+            .replace(text) { m -> "${spokenNumberWithSign(m.groupValues[1])}度" }
+        // Fahrenheit
+        text = Regex("(-?\\d+(?:\\.\\d+)?)\\s*(?:°\\s*[Ff]|℉)")
+            .replace(text) { m -> "${spokenNumberWithSign(m.groupValues[1])}华氏度" }
+        // Generic degree symbol attached to number
+        text = Regex("(-?\\d+(?:\\.\\d+)?)\\s*°")
+            .replace(text) { m -> "${spokenNumberWithSign(m.groupValues[1])}度" }
+        // Standalone degree units if any remain
+        text = text.replace(Regex("°\\s*[Cc]|℃"), "摄氏度")
+        text = text.replace(Regex("°\\s*[Ff]|℉"), "华氏度")
+
+        // Percentage range: e.g. 30%~60%, 30% ~ 60%
+        text = Regex("(\\d+(?:\\.\\d+)?)\\s*[%％]?\\s*(?:~|～|—|–|至|到)\\s*(\\d+(?:\\.\\d+)?)\\s*[%％]")
+            .replace(text) { m -> "百分之${m.groupValues[1]}到${m.groupValues[2]}" }
+        // Single percentage: e.g. 80%, 100%, 45％ -> 百分之80, 百分之100, 百分之45
+        text = Regex("(\\d+(?:\\.\\d+)?)\\s*[%％]")
+            .replace(text) { m -> "百分之${m.groupValues[1]}" }
+
+        // Common weather units
+        text = Regex("(\\d+(?:\\.\\d+)?)\\s*km/h", RegexOption.IGNORE_CASE)
+            .replace(text) { m -> "每小时${m.groupValues[1]}公里" }
+        text = Regex("(\\d+(?:\\.\\d+)?)\\s*m/s", RegexOption.IGNORE_CASE)
+            .replace(text) { m -> "每秒${m.groupValues[1]}米" }
+        text = Regex("(\\d+(?:\\.\\d+)?)\\s*mm\\b", RegexOption.IGNORE_CASE)
+            .replace(text) { m -> "${m.groupValues[1]}毫米" }
+
+        // Generic numeric tilde range: 10~20 -> 10到20
+        text = Regex("(-?\\d+(?:\\.\\d+)?)\\s*(?:~|～)\\s*(-?\\d+(?:\\.\\d+)?)")
+            .replace(text) { m -> "${m.groupValues[1]}到${m.groupValues[2]}" }
+        return text
+    }
+
+    private fun spokenNumberWithSign(raw: String): String {
+        return if (raw.startsWith("-")) "零下${raw.removePrefix("-")}" else raw
     }
 
     /**

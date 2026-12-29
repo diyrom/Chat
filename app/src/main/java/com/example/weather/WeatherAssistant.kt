@@ -970,12 +970,16 @@ object WeatherAssistant {
     }.trim()
 
     fun formatSpokenForecast(f: WeatherForecast): String = buildString {
+        fun spokenTemp(c: Double): String {
+            val rounded = c.roundToInt()
+            return if (rounded < 0) "零下${-rounded}度" else "${rounded}度"
+        }
         append("${f.locationName}${f.dateLabel}${f.conditionText}，")
         if (f.currentTempC != null) {
-            append("当前气温 ${f.currentTempC.roundToInt()} 度，")
+            append("当前气温${spokenTemp(f.currentTempC)}，")
         }
-        append("全天 ${f.minTempC.roundToInt()} 到 ${f.maxTempC.roundToInt()} 度，")
-        append("降水概率 ${f.precipProbabilityMax}%。")
+        append("全天${spokenTemp(f.minTempC)}到${spokenTemp(f.maxTempC)}，")
+        append("降雨概率百分之${f.precipProbabilityMax}。")
         f.careTips.firstOrNull()?.let { append(it) }
     }
 }

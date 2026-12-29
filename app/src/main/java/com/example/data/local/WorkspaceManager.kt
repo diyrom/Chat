@@ -75,8 +75,9 @@ object WorkspaceManager {
     private const val MAX_ENTRY_COUNT = 800
     private const val MAX_SINGLE_FILE_BYTES = 8L * 1024 * 1024 // 8 MB
     private const val MAX_TOTAL_EXTRACT_BYTES = 60L * 1024 * 1024 // 60 MB
-    private const val MAX_AI_CONTEXT_CHARS = 90_000
-    private const val MAX_SINGLE_AI_FILE_CHARS = 16_000
+    private const val MAX_AI_CONTEXT_CHARS = 180_000
+    private const val MAX_SINGLE_AI_FILE_CHARS = 40_000
+    private const val MAX_SINGLE_AI_FILE_BYTES = 250_000L
 
     private val IGNORED_DIR_PARTS = setOf(
         "__MACOSX", ".git", "node_modules", ".gradle", "build", "dist", ".idea", "__pycache__"
@@ -229,7 +230,30 @@ object WorkspaceManager {
         return fileName in IGNORED_FILE_NAMES
     }
 
-    private fun buildAiContextFromProject(
+    private val LOW_PRIORITY_EXTENSIONS = setOf("css", "scss", "md", "txt", "csv", "yaml", "yml", "toml", "properties")
+    private val SKIPPED_CONTEXT_FILE_NAMES = setOf(
+        "license", "license.txt", "license.md", "notice", "changelog.md",
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.lock", "cargo.lock"
+    )
+
+    private fun isNoisyContextFile(relPath: String): Boolean {
+        val lower = relPath.lowercase()
+        val fileName = lower.substringAfterLast('/')
+        return fileName in SKIPPED_CONTEXT_FILE_NAMES ||
+            fileName.endsWith(".min.js") ||
+            fileName.endsWith(".min.css") ||
+            fileName.endsWith(".map")
+    }
+
+    private fun contextPriority(relPath: String): Int {
+        val ext = relPath.substringAfterLast('.', "").lowercase()
+        return when {
+            ext in LOW_PRIORITY_EXTENSIONS -> 1
+            else -> 0
+        }
+    }
+
+    internal fun buildAiContextFromProject(
         rootDir: File,
         projectName: String,
         relPaths: List<String>,
@@ -237,39 +261,70 @@ object WorkspaceManager {
     ): String {
         val sortedPaths = relPaths.sorted()
         val sb = StringBuilder()
-        sb.append("【已自动解压 ZIP 项目：").append(projectName)
+        sb.append("【已由 App 自动解压 ZIP 项目：").append(projectName)
             .append(" · 工作区ID: ").append(projectId)
             .append(" · 共 ").append(sortedPaths.size).append(" 个文件】\n")
         sb.append("目录清单：\n")
-        sortedPaths.take(120).forEach { sb.append("- ").append(it).append("\n") }
-        if (sortedPaths.size > 120) {
-            sb.append("- ...（其余 ").append(sortedPaths.size - 120).append(" 个文件已省略）\n")
+        sortedPaths.take(150).forEach { sb.append("- ").append(it).append("\n") }
+        if (sortedPaths.size > 150) {
+            sb.append("- ...（其余 ").append(sortedPaths.size - 150).append(" 个文件已省略）\n")
         }
         sb.append("\n")
 
+        val prioritizedPaths = sortedPaths.sortedWith(compareBy<String> { contextPriority(it) }.thenBy { it })
         var usedChars = sb.length
         var includedFiles = 0
-        for (rel in sortedPaths) {
-            if (usedChars >= MAX_AI_CONTEXT_CHARS) break
+        val truncatedFiles = mutableListOf<String>()
+        val omittedCodeFiles = mutableListOf<String>()
+
+        for (rel in prioritizedPaths) {
             val ext = rel.substringAfterLast('.', "").lowercase()
-            if (ext !in READABLE_EXTENSIONS) continue
+            if (ext !in READABLE_EXTENSIONS || isNoisyContextFile(rel)) continue
             val f = File(rootDir, rel)
-            if (!f.exists() || f.length() > 120_000L) continue
+            if (!f.exists() || f.length() > MAX_SINGLE_AI_FILE_BYTES) {
+                omittedCodeFiles.add(rel)
+                continue
+            }
+            if (usedChars >= MAX_AI_CONTEXT_CHARS) {
+                omittedCodeFiles.add(rel)
+                continue
+            }
             val content = runCatching { f.readText(Charsets.UTF_8) }.getOrNull() ?: continue
-            val trimmed = if (content.length > MAX_SINGLE_AI_FILE_CHARS) {
+            val wasTruncated = content.length > MAX_SINGLE_AI_FILE_CHARS
+            val trimmed = if (wasTruncated) {
                 content.take(MAX_SINGLE_AI_FILE_CHARS) + "\n// ... [文件较长已截断]"
             } else content
-            if (usedChars + trimmed.length + rel.length + 30 > MAX_AI_CONTEXT_CHARS) continue
+            if (usedChars + trimmed.length + rel.length + 30 > MAX_AI_CONTEXT_CHARS) {
+                omittedCodeFiles.add(rel)
+                continue
+            }
             sb.append("### ").append(rel).append("\n```").append(ext).append("\n")
             sb.append(trimmed)
             if (!trimmed.endsWith("\n")) sb.append("\n")
             sb.append("```\n\n")
             usedChars = sb.length
             includedFiles++
+            if (wasTruncated) truncatedFiles.add(rel)
         }
 
-        sb.append("\n【回写打包协议】：如果需要修复或修改此项目并让 App 自动重新打包为新 ZIP，请按以下格式输出每个修改/新增文件的完整内容：\n")
+        if (truncatedFiles.isNotEmpty()) {
+            sb.append("【以下文件因较长被截断，未经用户补全请勿整文件覆盖】：")
+                .append(truncatedFiles.take(30).joinToString("、"))
+                .append("\n")
+        }
+        if (omittedCodeFiles.isNotEmpty()) {
+            sb.append("【以下可读文件因超出上下文预算未附带全文】：")
+                .append(omittedCodeFiles.take(40).joinToString("、"))
+                .append(if (omittedCodeFiles.size > 40) " 等 ${omittedCodeFiles.size} 个文件" else "")
+                .append("\n")
+        }
+
+        sb.append("\n【重要说明 — App 本地自动回写打包协议】：\n")
+        sb.append("压缩包已由 OmniChat App 在手机本地完整解压并保存原文件；你不需要拥有文件系统、终端或 ZIP 打包权限。\n")
+        sb.append("当用户要求“修复并重新打包”时，请不要拒绝说无法解压/打包；只需按下方格式输出你已看到完整内容、需要修改或新增的文件：\n")
         sb.append("<<<FILE:相对路径>>>\n```语言\n完整文件内容\n```\n<<<END_FILE>>>\n")
+        sb.append("App 收到上述标记后，会自动把这些文件覆盖到原项目的副本上，保留其余未改动文件，并重新打包出可下载的新 ZIP。\n")
+        sb.append("注意：对于上面标明被截断或未附带全文的文件，请不要凭空伪造整文件，可明确列出文件名请用户补充或提供修改建议；其他完整可见的文件可直接按协议输出。\n")
         if (includedFiles == 0) {
             sb.append("（注：未发现可读文本源代码文件，仅附加了目录清单）\n")
         }

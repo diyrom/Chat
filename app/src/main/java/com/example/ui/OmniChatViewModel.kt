@@ -1954,7 +1954,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         )
                     )
                     if (intent.wantsSpeechBroadcast || _uiState.value.preferences.ttsAutoRead) {
-                        speakMessage(assistantId, result.formattedMessage)
+                        speakMessage(assistantId, WeatherAssistant.formatSpokenForecast(result.forecast))
                     }
                 }
                 is WeatherResult.Error -> {
