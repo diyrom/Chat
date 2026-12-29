@@ -282,4 +282,32 @@ class SpeechUnitsAndWorkspaceTest {
         val viewingNew = viewingA.copy(currentConversationId = null)
         assertFalse(viewingNew.isStreaming)
     }
+
+    @Test
+    fun excludesLiveModelsCools400ModelIdsAndFormatsForceFinalizePrompt() {
+        // Real-time audio / live models must never be selected for ZIP coding tasks
+        assertTrue(com.example.routing.AutoModelRouter.isNonChatModel("gemini-3.8-live"))
+        assertTrue(com.example.routing.AutoModelRouter.isNonChatModel("gemini-2.5-flash-native-audio-preview"))
+        assertFalse(com.example.routing.AutoModelRouter.isNonChatModel("gemini-2.5-pro"))
+        assertFalse(com.example.routing.AutoModelRouter.isNonChatModel("Qwen/Qwen3-Coder-30B-A3B-Instruct"))
+
+        // HTTP 400 invalid model-ID errors must be recorded & cooled down per model
+        assertTrue(com.example.routing.ModelHealthManager.isNotFoundError("请求参数错误 (400): Model id: Qwen/Qwen3.5-27B"))
+        assertTrue(com.example.routing.ModelHealthManager.shouldRecordFailure("请求参数错误 (400): Model id: Qwen/Qwen3.5-27B"))
+        assertTrue(com.example.routing.ModelHealthManager.shouldRecordFailure("请求参数错误 (400): invalid model name"))
+        assertFalse(com.example.routing.ModelHealthManager.shouldRecordFailure("请求参数错误 (400): invalid temperature value"))
+
+        // Wrap-up finalize prompt instructs the model to stop calling tools and emit patches now
+        val wrapped = com.example.data.local.WorkspaceAgent.formatResultsForNextTurn(
+            results = listOf(
+                com.example.data.local.WorkspaceToolResult(
+                    call = com.example.data.local.WorkspaceToolCall.ReadFile("core/bootstrap.php", 1, 600),
+                    output = "1| <?php"
+                )
+            ),
+            forceFinalize = true
+        )
+        assertTrue(wrapped.contains("已停止继续读取工具"))
+        assertTrue(wrapped.contains("<<<PATCH:相对路径>>>"))
+    }
 }

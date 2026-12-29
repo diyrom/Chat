@@ -27,6 +27,7 @@ object AutoModelRouter {
     private val nonChatKeywords = listOf(
         "embedding", "text-embedding", "embed-", "-embed", "rerank", "bge-",
         "whisper", "tts", "speech", "moderation", "transcribe", "realtime",
+        "-live", "live-", ".live", "native-audio",
         "davinci-002", "babbage-002", "curie", "ada-001", "aqa",
         "deep-research", "text-bison", "chat-bison", "veo-", "sora",
         "imagen", "dall-e", "gpt-image", "flux", "sdxl", "stable-diffusion",
@@ -254,7 +255,7 @@ object AutoModelRouter {
         nowMs: Long = System.currentTimeMillis(),
         excludedKeys: Set<String> = emptySet(),
         excludedProviderIds: Set<String> = emptySet(),
-        maxCount: Int = 8,
+        maxCount: Int = 16,
         preferredProviderId: String? = null,
         preferredModel: String? = null,
         stickinessBonus: Int = 0

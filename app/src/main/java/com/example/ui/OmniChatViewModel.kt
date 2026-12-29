@@ -1248,7 +1248,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
                     val maxRounds = if (activeProjectDir != null) WorkspaceAgent.MAX_AGENT_ROUNDS else 1
                     var round = 0
-                    while (round < maxRounds) {
+                    while (round <= maxRounds) {
                         round++
                         rawContentBuilder.clear()
                         errorMsg = null
@@ -1348,14 +1348,55 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
                         // Flush final round output cleanly
                         val (_, roundCleanContent) = splitThinkTags(rawContentBuilder.toString())
-                        if (errorMsg != null || cancelled || activeProjectDir == null || round >= maxRounds) {
+                        if (errorMsg != null || cancelled || activeProjectDir == null) {
                             break
                         }
                         val hasPatchesAlready = WorkspaceManager.parseFilePatches(roundCleanContent).isNotEmpty() ||
                             WorkspaceManager.parseSearchReplacePatches(roundCleanContent).isNotEmpty()
-                        val rawToolCalls = if (!hasPatchesAlready) {
-                            WorkspaceAgent.parseToolCalls(roundCleanContent)
-                        } else emptyList()
+                        if (hasPatchesAlready) {
+                            break
+                        }
+
+                        // If we're at the final round and the AI still didn't produce patches (e.g. kept reading),
+                        // run one explicit wrap-up turn that forbids further tool calls.
+                        if (round == maxRounds) {
+                            val stillWantsTools = WorkspaceAgent.parseToolCalls(roundCleanContent).isNotEmpty()
+                            if (stillWantsTools && toolTraceLines.isNotEmpty()) {
+                                val wrapMsg = "> 已完成代码读取，正在汇总问题并生成修复补丁与打包…"
+                                toolTraceLines.add(wrapMsg)
+                                patchActiveStream(
+                                    conversationId = conversationId,
+                                    text = toolTraceLines.joinToString("\n"),
+                                    reasoning = explicitReasoningBuilder.toString()
+                                )
+                                agentHistory.add(
+                                    MessageEntity(
+                                        id = UUID.randomUUID().toString(),
+                                        conversationId = conversationId,
+                                        role = "assistant",
+                                        content = WorkspaceAgent.stripToolCallMarkup(roundCleanContent)
+                                            .ifBlank { "已完成代码读取，准备汇总修复。" },
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                                agentHistory.add(
+                                    MessageEntity(
+                                        id = UUID.randomUUID().toString(),
+                                        conversationId = conversationId,
+                                        role = "user",
+                                        content = WorkspaceAgent.FORCE_FINALIZE_PROMPT,
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                                continue
+                            }
+                            break
+                        }
+                        if (round > maxRounds) {
+                            break
+                        }
+
+                        val rawToolCalls = WorkspaceAgent.parseToolCalls(roundCleanContent)
                         // Deduplicate across rounds so the model can never loop on the same tool call twice
                         val toolCalls = rawToolCalls.filter { call ->
                             executedToolCalls.add(call.toString())
@@ -1384,6 +1425,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                             )
                         )
                         // Append assistant tool-request + local tool output turn for the next round
+                        val shouldForceFinalizeNext = round >= maxRounds - 1
                         agentHistory.add(
                             MessageEntity(
                                 id = UUID.randomUUID().toString(),
@@ -1400,7 +1442,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                 id = UUID.randomUUID().toString(),
                                 conversationId = conversationId,
                                 role = "user",
-                                content = WorkspaceAgent.formatResultsForNextTurn(results),
+                                content = WorkspaceAgent.formatResultsForNextTurn(
+                                    results = results,
+                                    forceFinalize = shouldForceFinalizeNext
+                                ),
                                 timestamp = System.currentTimeMillis()
                             )
                         )

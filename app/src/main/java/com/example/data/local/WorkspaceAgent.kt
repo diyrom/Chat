@@ -34,10 +34,10 @@ data class WorkspaceToolResult(
  * and listing project structure without sending the entire 800KB archive on every turn.
  */
 object WorkspaceAgent {
-    const val MAX_AGENT_ROUNDS = 6
-    const val DEFAULT_READ_LINES = 400
-    const val MAX_READ_LINES = 600
-    private const val MAX_TOOL_OUTPUT_CHARS = 24_000
+    const val MAX_AGENT_ROUNDS = 10
+    const val DEFAULT_READ_LINES = 600
+    const val MAX_READ_LINES = 900
+    private const val MAX_TOOL_OUTPUT_CHARS = 36_000
     private const val MAX_SEARCH_HITS = 40
     private const val MAX_SEARCH_QUERY_LEN = 80
     private const val MAX_SINGLE_FILE_READ_BYTES = 2L * 1024 * 1024 // 2 MB
@@ -353,19 +353,37 @@ object WorkspaceAgent {
         return WorkspaceToolResult(WorkspaceToolCall.ListFiles, sb.toString())
     }
 
-    fun formatResultsForNextTurn(results: List<WorkspaceToolResult>): String = buildString {
+    const val FORCE_FINALIZE_PROMPT =
+        "【已停止继续读取工具 — 请立刻收尾并输出修复补丁】\n" +
+            "你已经读取了足够多的项目代码，现在不要再调用任何 <<<READ_FILE:...>>> / <<<SEARCH:...>>> / <tool_call> 工具。\n" +
+            "请立刻基于上面已经真实读取到的文件内容：\n" +
+            "1) 简明列出确认存在的安全或逻辑问题；\n" +
+            "2) 直接使用下方协议输出实际修改，让 App 立刻为你自动重打包新 ZIP：\n" +
+            "   • 精准局部补丁（推荐大文件）：\n" +
+            "     <<<PATCH:相对路径>>>\n<<<SEARCH>>>\n原有代码片段（须与文件原文完全一致）\n<<<REPLACE>>>\n修改后代码片段\n<<<END_PATCH>>>\n" +
+            "   • 整文件替换/新增（适合小文件）：\n" +
+            "     <<<FILE:相对路径>>>\n```语言\n完整文件内容\n```\n<<<END_FILE>>>\n"
+
+    fun formatResultsForNextTurn(
+        results: List<WorkspaceToolResult>,
+        forceFinalize: Boolean = false
+    ): String = buildString {
         append("【OmniChat App 本地工作区工具返回结果】\n")
         results.forEach { r ->
             append("\n--- 工具：").append(r.call.summaryLabel()).append(" ---\n")
             append(r.output.trimEnd()).append("\n")
         }
-        append("\n请基于以上真实文件内容继续：\n")
-        append("1) 如仍需查看其他文件或后续行号，可继续调用 <<<READ_FILE:相对路径:起始行-结束行>>> 或 <<<SEARCH:关键词>>>；\n")
-        append("2) 如已定位问题并准备修复，请直接用下方精准补丁或整文件协议输出修改，App 会自动应用并重新打包新 ZIP：\n")
-        append("   • 精准局部补丁（推荐用于几百~4000行大文件，避免超时与截断）：\n")
-        append("     <<<PATCH:相对路径>>>\n<<<SEARCH>>>\n原有代码片段（须与文件原文完全一致）\n<<<REPLACE>>>\n修改后代码片段\n<<<END_PATCH>>>\n")
-        append("   • 整文件替换/新增（适合小文件或新文件）：\n")
-        append("     <<<FILE:相对路径>>>\n```语言\n完整文件内容\n```\n<<<END_FILE>>>\n")
+        if (forceFinalize) {
+            append("\n").append(FORCE_FINALIZE_PROMPT)
+        } else {
+            append("\n请基于以上真实文件内容继续：\n")
+            append("1) 如仍需查看其他关键文件，可继续调用 <<<READ_FILE:相对路径:起始行-结束行>>> 或 <<<SEARCH:关键词>>>；\n")
+            append("2) 如已定位问题并准备修复，请直接用下方精准补丁或整文件协议输出修改，App 会自动应用并重新打包新 ZIP：\n")
+            append("   • 精准局部补丁（推荐用于几百~4000行大文件，避免超时与截断）：\n")
+            append("     <<<PATCH:相对路径>>>\n<<<SEARCH>>>\n原有代码片段（须与文件原文完全一致）\n<<<REPLACE>>>\n修改后代码片段\n<<<END_PATCH>>>\n")
+            append("   • 整文件替换/新增（适合小文件或新文件）：\n")
+            append("     <<<FILE:相对路径>>>\n```语言\n完整文件内容\n```\n<<<END_FILE>>>\n")
+        }
     }
 
     fun formatBytesCompact(bytes: Long): String = when {

@@ -458,12 +458,17 @@ class ModelHealthManager(
 
         fun isNotFoundError(errorMessage: String): Boolean {
             val m = errorMessage.lowercase()
-            return m.contains("404") || m.contains("不存在") || m.contains("model_not_found") || m.contains("not found")
+            return m.contains("404") || m.contains("不存在") || m.contains("model_not_found") || m.contains("not found") ||
+                (m.contains("400") && (
+                    m.contains("model id") || m.contains("invalid model") || m.contains("unknown model") ||
+                        m.contains("model not") || m.contains("does not exist") || m.contains("not supported") ||
+                        m.contains("not available") || m.contains("not a valid model") || m.contains("no such model")
+                    ))
         }
 
         /**
          * Avoid blaming a specific model when the error is a user auth typo (e.g. 401 bad key).
-         * 403 permission/region/tier restrictions DO vary per model and are eligible for cooldown.
+         * 403 permission/region/tier restrictions and 400 invalid model-ID errors DO vary per model.
          */
         fun shouldRecordFailure(errorMessage: String): Boolean {
             val m = errorMessage.lowercase()
