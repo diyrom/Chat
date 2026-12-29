@@ -100,7 +100,9 @@ fun LiveCallOverlay(
     onManualIdentify: () -> Unit,
     onInterruptSpeaking: () -> Unit,
     onFrameCaptured: (ByteArray) -> Unit,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    onMicPermissionGranted: () -> Unit = {},
+    onForceFinishSpeaking: () -> Unit = {}
 ) {
     BackHandler(onBack = onEndCall)
 
@@ -111,14 +113,28 @@ fun LiveCallOverlay(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var hasMicPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
     val cameraPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPerm = granted
     }
+    val micPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPerm = granted
+        if (granted) onMicPermissionGranted()
+    }
 
-    LaunchedEffect(state.mode) {
-        if (state.mode == LiveCallMode.VIDEO_CALL && !hasCameraPerm) {
+    LaunchedEffect(state.mode, hasMicPerm) {
+        if (!hasMicPerm) {
+            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else if (state.mode == LiveCallMode.VIDEO_CALL && !hasCameraPerm) {
             cameraPermLauncher.launch(Manifest.permission.CAMERA)
         }
     }
@@ -358,11 +374,41 @@ fun LiveCallOverlay(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = state.statusDetail.ifBlank { state.phase.label },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (state.phase == LiveCallPhase.LISTENING && !state.isMuted) {
+                                    LiveMicLevelBars(
+                                        rmsDb = state.rmsDb,
+                                        speechDetected = state.isSpeechDetected
+                                    )
+                                }
+                                Text(
+                                    text = state.statusDetail.ifBlank { state.phase.label },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (state.isSpeechDetected) Color(0xFF4ADE80) else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (state.phase == LiveCallPhase.LISTENING && state.isSpeechDetected) {
+                                    Surface(
+                                        onClick = onForceFinishSpeaking,
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = Color(0xFF1F6F5B),
+                                        modifier = Modifier.testTag("call_finish_speaking_button")
+                                    ) {
+                                        Text(
+                                            text = "说完发送",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
                             if (state.liveUserSubtitle.isNotBlank()) {
                                 Text(
                                     text = "你：${state.liveUserSubtitle}",
@@ -652,6 +698,33 @@ private fun LiveCameraPreview(
         factory = { previewView },
         modifier = modifier
     )
+}
+
+@Composable
+private fun LiveMicLevelBars(
+    rmsDb: Float,
+    speechDetected: Boolean
+) {
+    val activeColor = if (speechDetected) Color(0xFF4ADE80) else Color(0xFF60A5FA)
+    val inactiveColor = Color.White.copy(alpha = 0.22f)
+    val level = (rmsDb / 8f).coerceIn(0f, 1f)
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val thresholds = listOf(0.08f, 0.22f, 0.40f, 0.62f, 0.84f)
+        val heights = listOf(6.dp, 10.dp, 14.dp, 10.dp, 6.dp)
+        thresholds.forEachIndexed { idx, th ->
+            val lit = level >= th
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(heights[idx])
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (lit) activeColor else inactiveColor)
+            )
+        }
+    }
 }
 
 private fun formatCallDuration(seconds: Long): String {

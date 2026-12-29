@@ -196,7 +196,9 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                     onManualIdentify = viewModel.liveCallController::triggerManualVisionIdentify,
                     onInterruptSpeaking = viewModel.liveCallController::interruptSpeaking,
                     onFrameCaptured = viewModel.liveCallController::updateLatestCameraFrame,
-                    onDismissError = viewModel.liveCallController::clearErrorNotice
+                    onDismissError = viewModel.liveCallController::clearErrorNotice,
+                    onMicPermissionGranted = viewModel.liveCallController::onMicPermissionGranted,
+                    onForceFinishSpeaking = viewModel.liveCallController::forceFinishSpeaking
                 )
             }
 

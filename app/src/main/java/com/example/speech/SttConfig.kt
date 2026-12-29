@@ -157,6 +157,8 @@ object SttAudioUtils {
         if ((s.startsWith("“") && s.endsWith("”")) || (s.startsWith("\"") && s.endsWith("\""))) {
             if (s.length >= 2) s = s.substring(1, s.length - 1).trim()
         }
-        return SpeechTechNormalizer.normalize(ChineseNumberItn.normalize(s))
+        return runCatching {
+            SpeechTechNormalizer.normalize(ChineseNumberItn.normalize(s))
+        }.getOrDefault(s)
     }
 }

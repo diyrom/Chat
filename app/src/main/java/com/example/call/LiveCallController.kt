@@ -23,8 +23,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class LiveCallMode(val label: String) {
     VOICE_CALL("实时语音通话"),
@@ -56,6 +59,7 @@ data class LiveCallUiState(
     val autoVisionScan: Boolean = false,
     val isFrameFrozen: Boolean = false,
     val rmsDb: Float = 0f,
+    val isSpeechDetected: Boolean = false,
     val liveUserSubtitle: String = "",
     val liveAiSubtitle: String = "",
     val statusDetail: String = "",
@@ -67,11 +71,43 @@ data class LiveCallUiState(
 )
 
 /**
+ * Pure-Kotlin adaptive energy VAD gate for phone mics with varying hardware gain
+ * (especially during simultaneous CameraX preview in video calls).
+ */
+class AdaptiveVadGate {
+    var noiseFloor: Float = 0.8f
+        private set
+
+    fun startThreshold(): Float = (noiseFloor + 1.35f).coerceIn(2.0f, 3.8f)
+
+    fun keepThreshold(): Float = (noiseFloor + 0.75f).coerceIn(1.5f, 3.0f)
+
+    fun reset() {
+        noiseFloor = 0.8f
+    }
+
+    fun updateAmbient(rmsDb: Float) {
+        val clamped = rmsDb.coerceIn(0f, 5.5f)
+        // Track downward quickly and upward very slowly so loud speech doesn't raise the floor
+        noiseFloor = if (clamped < noiseFloor) {
+            noiseFloor * 0.72f + clamped * 0.28f
+        } else {
+            noiseFloor * 0.94f + clamped * 0.06f
+        }
+    }
+
+    fun isSpeechStart(rmsDb: Float): Boolean = rmsDb >= startThreshold()
+
+    fun isSpeechContinue(rmsDb: Float): Boolean = rmsDb >= keepThreshold()
+}
+
+/**
  * Orchestrates continuous hands-free AI Voice / Video Call sessions:
- * - Native 16kHz AudioRecord + energy VAD loop (no third-party speech SDK required)
- * - Routes utterances through local SttEngineCoordinator (Sherpa-ONNX offline model)
- * - Captures latest camera frame in Video Call mode for species/object/problem recognition
- * - Auto-plays AI replies via TtsManager and supports instant barge-in interruption
+ * - Native 16kHz AudioRecord with automatic AudioSource fallback (MIC -> VOICE_COMMUNICATION -> VOICE_RECOGNITION)
+ * - Adaptive energy VAD loop that reliably hears arm's-length speech in both voice and video calls
+ * - Automatic crash/hang recovery back to LISTENING on any STT error
+ * - Safe AudioRecord handoff across stop/start/interrupt cycles
+ * - Auto-plays AI replies via TtsManager with barge-in interruption and stuck-TTS watchdog
  */
 class LiveCallController(
     private val context: Context,
@@ -97,7 +133,8 @@ class LiveCallController(
     private var timerJob: Job? = null
     private var autoScanJob: Job? = null
     private var turnJob: Job? = null
-    private var audioRecord: AudioRecord? = null
+    private val vadSessionSeq = AtomicInteger(0)
+    private val forceFlushRequested = AtomicBoolean(false)
 
     private val latestFrameLock = Any()
     private var latestFrameFile: File? = null
@@ -120,14 +157,21 @@ class LiveCallController(
     }
 
     fun startCall(mode: LiveCallMode, visionModelLabel: String) {
+        val previousVad = vadJob
         endCall()
         lastAutoScanAt = 0L
+        val sherpaReady = sttCoordinator.sherpaManager.isModelReady()
+        val initialError = if (!sherpaReady) {
+            "本地离线语音包尚未下载，通话暂无法转写语音；请先到「偏好设置」一键下载 Sherpa-ONNX 离线包"
+        } else null
         _state.value = LiveCallUiState(
             isActive = true,
             mode = mode,
             phase = LiveCallPhase.LISTENING,
             autoVisionScan = false,
             activeVisionModelLabel = visionModelLabel,
+            activeSttSource = if (sherpaReady) "本地 Sherpa-ONNX" else "",
+            errorNotice = initialError,
             statusDetail = if (mode == LiveCallMode.VIDEO_CALL) {
                 "视频通话已接通，直接说话即可结合画面解答（或点立即识别）"
             } else {
@@ -135,7 +179,20 @@ class LiveCallController(
             }
         )
         startDurationTimer()
-        startVadLoop()
+        startVadLoop(waitForJob = previousVad)
+    }
+
+    fun onMicPermissionGranted() {
+        if (_state.value.isActive && !_state.value.isMuted) {
+            clearErrorNotice()
+            startVadLoop(waitForJob = vadJob)
+        }
+    }
+
+    fun forceFinishSpeaking() {
+        if (_state.value.isActive && _state.value.phase == LiveCallPhase.LISTENING) {
+            forceFlushRequested.set(true)
+        }
     }
 
     fun switchMode(mode: LiveCallMode) {
@@ -157,6 +214,9 @@ class LiveCallController(
             autoScanJob?.cancel()
             autoScanJob = null
         }
+        if (!_state.value.isMuted) {
+            startVadLoop()
+        }
     }
 
     fun toggleMute() {
@@ -165,6 +225,7 @@ class LiveCallController(
             it.copy(
                 isMuted = next,
                 rmsDb = 0f,
+                isSpeechDetected = false,
                 phase = if (next && it.phase == LiveCallPhase.LISTENING) LiveCallPhase.PAUSED
                 else if (!next && it.phase == LiveCallPhase.PAUSED) LiveCallPhase.LISTENING
                 else it.phase,
@@ -172,7 +233,7 @@ class LiveCallController(
             )
         }
         if (!next && _state.value.isActive) {
-            startVadLoop()
+            startVadLoop(waitForJob = vadJob)
         } else if (next) {
             stopVadOnly()
         }
@@ -229,10 +290,12 @@ class LiveCallController(
         onStopSpeaking()
         turnJob?.cancel()
         turnJob = null
+        forceFlushRequested.set(false)
         if (_state.value.isActive && !_state.value.isMuted) {
             _state.update {
                 it.copy(
                     phase = LiveCallPhase.LISTENING,
+                    isSpeechDetected = false,
                     statusDetail = "已打断，请继续说话…"
                 )
             }
@@ -246,6 +309,7 @@ class LiveCallController(
             _state.update {
                 it.copy(
                     phase = if (it.isMuted) LiveCallPhase.PAUSED else LiveCallPhase.LISTENING,
+                    isSpeechDetected = false,
                     statusDetail = if (it.isMuted) "已静音" else "继续聆听中…"
                 )
             }
@@ -260,6 +324,8 @@ class LiveCallController(
     }
 
     fun endCall() {
+        vadSessionSeq.incrementAndGet()
+        forceFlushRequested.set(false)
         autoScanJob?.cancel()
         autoScanJob = null
         timerJob?.cancel()
@@ -311,144 +377,248 @@ class LiveCallController(
     }
 
     @SuppressLint("MissingPermission")
-    private fun startVadLoop() {
-        if (!_state.value.isActive || _state.value.isMuted) return
-        if (vadJob?.isActive == true) return
-
-        val sampleRate = 16000
+    private fun createAudioRecord(audioSource: Int, sampleRate: Int): AudioRecord? {
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
-
         val recorder = runCatching {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                audioSource,
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 minBuf * 2
             )
-        }.getOrNull() ?: runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        }.getOrNull() ?: runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        }.getOrNull()
+        }.getOrNull() ?: return null
+        return if (recorder.state == AudioRecord.STATE_INITIALIZED) {
+            recorder
+        } else {
+            runCatching { recorder.release() }
+            null
+        }
+    }
 
-        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder?.release()
-            _state.update { it.copy(errorNotice = "麦克风初始化失败，请确认录音权限已授予") }
-            return
+    private fun startVadLoop(waitForJob: Job? = null) {
+        if (!_state.value.isActive || _state.value.isMuted) return
+        if (vadJob?.isActive == true && waitForJob == null) return
+
+        val mySessionId = vadSessionSeq.incrementAndGet()
+        forceFlushRequested.set(false)
+        val jobToAwait = waitForJob ?: vadJob
+        if (jobToAwait != null && jobToAwait !== vadJob) {
+            jobToAwait.cancel()
+        } else if (waitForJob != null) {
+            vadJob?.cancel()
         }
 
-        audioRecord = recorder
         vadJob = scope.launch(Dispatchers.IO) {
-            val buf = ShortArray(1600) // 100ms chunks
-            val preRoll = ArrayDeque<ShortArray>(8)
-            val speechChunks = mutableListOf<ShortArray>()
-            var inSpeech = false
-            var speechStartAt = 0L
-            var lastVoiceAt = 0L
-            var voicedChunks = 0
+            // Wait briefly for any previous AudioRecord instance to release the hardware mic cleanly
+            if (jobToAwait != null) {
+                withTimeoutOrNull(600L) { runCatching { jobToAwait.join() } }
+            }
+            if (!isActive || mySessionId != vadSessionSeq.get() || !_state.value.isActive || _state.value.isMuted) {
+                return@launch
+            }
 
-            try {
-                recorder.startRecording()
-                while (isActive && _state.value.isActive && !_state.value.isMuted) {
-                    val read = recorder.read(buf, 0, buf.size)
-                    if (read <= 0) continue
+            // Prefer MIC first (works reliably alongside CameraX & has stronger gain on most OEM ROMs)
+            val sources = listOf(
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION
+            )
+            var sourceIndex = 0
+            val sampleRate = 16000
+            val vadGate = AdaptiveVadGate()
 
-                    val curPhase = _state.value.phase
-                    // Pause VAD capture while AI is actively transcribing, thinking, or speaking
-                    if (curPhase != LiveCallPhase.LISTENING || isTtsBusyProvider()) {
-                        preRoll.clear()
-                        speechChunks.clear()
-                        inSpeech = false
-                        userCurrentlySpeaking = false
-                        voicedChunks = 0
-                        _state.update { it.copy(rmsDb = 0f) }
-                        continue
+            while (isActive && mySessionId == vadSessionSeq.get() && _state.value.isActive && !_state.value.isMuted) {
+                val chosenSource = sources[sourceIndex % sources.size]
+                val recorder = createAudioRecord(chosenSource, sampleRate)
+                if (recorder == null) {
+                    sourceIndex++
+                    if (sourceIndex >= sources.size) {
+                        _state.update {
+                            it.copy(errorNotice = "麦克风初始化失败，请确认录音权限已授予且未被其他应用占用")
+                        }
+                        return@launch
+                    }
+                    delay(120L)
+                    continue
+                }
+
+                val buf = ShortArray(1600) // 100ms chunks at 16kHz
+                val preRoll = ArrayDeque<ShortArray>(8)
+                val speechChunks = mutableListOf<ShortArray>()
+                var inSpeech = false
+                var speechStartAt = 0L
+                var lastVoiceAt = 0L
+                var voicedChunks = 0
+                var consecutiveBadReads = 0
+                var consecutiveAllZeros = 0
+                var needsSourceFallback = false
+
+                try {
+                    val startedOk = runCatching {
+                        recorder.startRecording()
+                        recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    }.getOrDefault(false)
+                    if (!startedOk) {
+                        needsSourceFallback = true
                     }
 
-                    val chunk = buf.copyOf(read)
-                    val rms = SttAudioUtils.computeRmsDb(chunk, read)
-                    val now = System.currentTimeMillis()
-                    _state.update { it.copy(rmsDb = rms) }
+                    while (!needsSourceFallback &&
+                        isActive &&
+                        mySessionId == vadSessionSeq.get() &&
+                        _state.value.isActive &&
+                        !_state.value.isMuted
+                    ) {
+                        val read = runCatching { recorder.read(buf, 0, buf.size) }.getOrDefault(-1)
+                        if (read <= 0) {
+                            consecutiveBadReads++
+                            delay(40L)
+                            if (consecutiveBadReads >= 12) {
+                                needsSourceFallback = true
+                            }
+                            continue
+                        }
+                        consecutiveBadReads = 0
 
-                    if (!inSpeech) {
-                        if (preRoll.size >= 6) preRoll.removeFirst()
-                        preRoll.addLast(chunk)
-                        if (rms >= 4.2f) {
-                            inSpeech = true
-                            userCurrentlySpeaking = true
-                            speechStartAt = now
-                            lastVoiceAt = now
-                            voicedChunks = 1
-                            speechChunks.clear()
-                            speechChunks.addAll(preRoll)
+                        val curPhase = _state.value.phase
+                        // Pause VAD capture while AI is actively transcribing, thinking, or speaking
+                        if (curPhase != LiveCallPhase.LISTENING || isTtsBusyProvider()) {
                             preRoll.clear()
-                            _state.update { it.copy(statusDetail = "听到你的声音了，请说完再停顿…") }
-                        }
-                    } else {
-                        speechChunks.add(chunk)
-                        if (rms >= 3.4f) {
-                            lastVoiceAt = now
-                            voicedChunks++
-                        }
-                        val silenceMs = now - lastVoiceAt
-                        val durMs = now - speechStartAt
-                        if ((silenceMs >= 2100L && durMs >= 650L) || durMs >= 28_000L) {
-                            val totalVoicedMs = voicedChunks * 100L
-                            val hasEnoughSpeech = voicedChunks >= 3 && durMs >= 650L
-                            val captured = if (hasEnoughSpeech) SttAudioUtils.combineChunks(speechChunks) else ShortArray(0)
                             speechChunks.clear()
                             inSpeech = false
                             userCurrentlySpeaking = false
                             voicedChunks = 0
-                            if (hasEnoughSpeech && captured.isNotEmpty()) {
-                                withContext(Dispatchers.Main) {
-                                    handleCapturedUtterance(captured, totalVoicedMs)
+                            forceFlushRequested.set(false)
+                            _state.update {
+                                if (it.rmsDb == 0f && !it.isSpeechDetected) it
+                                else it.copy(rmsDb = 0f, isSpeechDetected = false)
+                            }
+                            delay(30L)
+                            continue
+                        }
+
+                        // Detect dead/muted hardware audio stream (all literal zeros while listening)
+                        var hasNonZero = false
+                        for (i in 0 until read) {
+                            if (buf[i].toInt() != 0) {
+                                hasNonZero = true
+                                break
+                            }
+                        }
+                        if (!hasNonZero) {
+                            consecutiveAllZeros++
+                            if (consecutiveAllZeros >= 20 && sourceIndex < sources.lastIndex) {
+                                needsSourceFallback = true
+                                continue
+                            }
+                        } else {
+                            consecutiveAllZeros = 0
+                        }
+
+                        val chunk = buf.copyOf(read)
+                        val rms = SttAudioUtils.computeRmsDb(chunk, read)
+                        val now = System.currentTimeMillis()
+                        _state.update { it.copy(rmsDb = rms) }
+
+                        if (!inSpeech) {
+                            vadGate.updateAmbient(rms)
+                            if (preRoll.size >= 6) preRoll.removeFirst()
+                            preRoll.addLast(chunk)
+                            if (vadGate.isSpeechStart(rms)) {
+                                inSpeech = true
+                                userCurrentlySpeaking = true
+                                speechStartAt = now
+                                lastVoiceAt = now
+                                voicedChunks = 1
+                                speechChunks.clear()
+                                speechChunks.addAll(preRoll)
+                                preRoll.clear()
+                                _state.update {
+                                    it.copy(
+                                        isSpeechDetected = true,
+                                        statusDetail = "听到你的声音了，请说完停顿或点「说完发送」…"
+                                    )
                                 }
-                            } else {
-                                _state.update { it.copy(statusDetail = "继续聆听中…") }
+                            } else if (forceFlushRequested.getAndSet(false)) {
+                                _state.update { it.copy(statusDetail = "还未检测到说话声，请靠近麦克风重试") }
+                            }
+                        } else {
+                            speechChunks.add(chunk)
+                            if (vadGate.isSpeechContinue(rms)) {
+                                lastVoiceAt = now
+                                voicedChunks++
+                            }
+                            val silenceMs = now - lastVoiceAt
+                            val durMs = now - speechStartAt
+                            val manualFlush = forceFlushRequested.getAndSet(false)
+                            if (manualFlush || (silenceMs >= 1650L && durMs >= 450L) || durMs >= 28_000L) {
+                                val totalVoicedMs = voicedChunks * 100L
+                                val hasEnoughSpeech = if (manualFlush) {
+                                    speechChunks.size >= 3
+                                } else {
+                                    voicedChunks >= 2 && durMs >= 450L
+                                }
+                                val captured = if (hasEnoughSpeech) SttAudioUtils.combineChunks(speechChunks) else ShortArray(0)
+                                speechChunks.clear()
+                                inSpeech = false
+                                userCurrentlySpeaking = false
+                                voicedChunks = 0
+                                _state.update { it.copy(isSpeechDetected = false) }
+                                if (hasEnoughSpeech && captured.isNotEmpty()) {
+                                    withContext(Dispatchers.Main) {
+                                        handleCapturedUtterance(captured, totalVoicedMs)
+                                    }
+                                } else {
+                                    _state.update { it.copy(statusDetail = "继续聆听中…") }
+                                }
                             }
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    needsSourceFallback = true
+                } finally {
+                    userCurrentlySpeaking = false
+                    runCatching {
+                        if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
+                        recorder.release()
+                    }
                 }
-            } catch (_: Exception) {
-            } finally {
-                userCurrentlySpeaking = false
-                runCatching {
-                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
-                    recorder.release()
+
+                if (needsSourceFallback &&
+                    isActive &&
+                    mySessionId == vadSessionSeq.get() &&
+                    _state.value.isActive &&
+                    !_state.value.isMuted
+                ) {
+                    sourceIndex++
+                    if (sourceIndex >= sources.size * 2) {
+                        _state.update {
+                            it.copy(
+                                isSpeechDetected = false,
+                                errorNotice = "麦克风持续返回空数据，请检查系统录音权限或关闭占用麦克风的其他应用"
+                            )
+                        }
+                        return@launch
+                    }
+                    delay(160L)
+                } else {
+                    break
                 }
-                if (audioRecord === recorder) audioRecord = null
             }
         }
     }
 
     private fun stopVadOnly() {
+        vadSessionSeq.incrementAndGet()
         vadJob?.cancel()
         vadJob = null
-        runCatching {
-            audioRecord?.let { rec ->
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
-                rec.release()
-            }
-        }
-        audioRecord = null
+        userCurrentlySpeaking = false
     }
 
     private fun handleCapturedUtterance(pcmShorts: ShortArray, voicedMs: Long) {
@@ -457,23 +627,35 @@ class LiveCallController(
             it.copy(
                 phase = LiveCallPhase.TRANSCRIBING,
                 rmsDb = 0f,
+                isSpeechDetected = false,
                 statusDetail = "正在转写语音…"
             )
         }
         turnJob?.cancel()
         turnJob = scope.launch {
-            val sttResult = sttCoordinator.transcribeAudio(
-                pcmShorts = pcmShorts,
-                mode = sttModeProvider(),
-                languageMode = languageModeProvider(),
-                onStatus = { msg -> _state.update { it.copy(statusDetail = msg) } }
-            )
+            val sttResult = try {
+                sttCoordinator.transcribeAudio(
+                    pcmShorts = pcmShorts,
+                    mode = sttModeProvider(),
+                    languageMode = languageModeProvider(),
+                    onStatus = { msg -> _state.update { it.copy(statusDetail = msg) } }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                SttTranscribeResult.Failure(
+                    message = "语音识别异常：${t.message ?: "请重试"}"
+                )
+            }
+
+            if (!_state.value.isActive) return@launch
 
             when (sttResult) {
                 is SttTranscribeResult.Failure -> {
                     _state.update {
                         it.copy(
                             phase = if (it.isMuted) LiveCallPhase.PAUSED else LiveCallPhase.LISTENING,
+                            isSpeechDetected = false,
                             statusDetail = sttResult.message,
                             errorNotice = if (sttResult.suggestDownloadSherpa) sttResult.message else null
                         )
@@ -487,6 +669,7 @@ class LiveCallController(
                             it.copy(
                                 phase = if (it.isMuted) LiveCallPhase.PAUSED else LiveCallPhase.LISTENING,
                                 rmsDb = 0f,
+                                isSpeechDetected = false,
                                 statusDetail = "继续聆听中…"
                             )
                         }
@@ -533,6 +716,7 @@ class LiveCallController(
         _state.update {
             it.copy(
                 phase = LiveCallPhase.THINKING,
+                isSpeechDetected = false,
                 liveUserSubtitle = if (showUserLine) displayPrompt else "",
                 liveAiSubtitle = "",
                 statusDetail = when {
@@ -571,14 +755,30 @@ class LiveCallController(
                     phase = LiveCallPhase.SPEAKING,
                     liveAiSubtitle = replyText,
                     activeVisionModelLabel = modelUsedLabel.ifBlank { it.activeVisionModelLabel },
-                    statusDetail = "正在语音回复（点球体可随时打断）",
+                    statusDetail = "正在语音回复（点球体/画面可随时打断）",
                     turns = (it.turns + aiTurn).takeLast(20)
                 )
             }
             onSpeakReply(aiTurnId, replyText)
-            delay(900L)
-            if (_state.value.isActive && _state.value.phase == LiveCallPhase.SPEAKING && !isTtsBusyProvider()) {
-                notifyTtsPlaybackFinished()
+
+            // Watchdog: reliably return to LISTENING once TTS finishes (even if a TTS callback is missed)
+            var idleChecks = 0
+            val startedAt = System.currentTimeMillis()
+            while (isActive && _state.value.isActive && _state.value.phase == LiveCallPhase.SPEAKING) {
+                delay(500L)
+                if (!isTtsBusyProvider()) {
+                    idleChecks++
+                    if (idleChecks >= 2) {
+                        notifyTtsPlaybackFinished()
+                        break
+                    }
+                } else {
+                    idleChecks = 0
+                }
+                if (System.currentTimeMillis() - startedAt >= 45_000L) {
+                    notifyTtsPlaybackFinished()
+                    break
+                }
             }
         }
     }
@@ -614,7 +814,7 @@ class LiveCallController(
                 .lowercase()
             if (cleaned.isEmpty()) return true
             if (cleaned in NOISE_FILLER_TOKENS) return true
-            if (cleaned.length == 1 && cleaned[0].code in 0x4E00..0x9FFF && voicedMs < 900L) {
+            if (cleaned.length == 1 && cleaned[0].code in 0x4E00..0x9FFF && voicedMs < 700L) {
                 return true
             }
             return false
