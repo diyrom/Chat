@@ -10,6 +10,10 @@ sealed class AppCommand {
     data class EnableModelsByQuery(val query: String) : AppCommand()
     data object EnableAllModels : AppCommand()
     data object ShowDisabledModels : AppCommand()
+    data class InspectAllModels(
+        val focusVideoOnly: Boolean = false,
+        val refreshOnline: Boolean = false
+    ) : AppCommand()
     data object ShowSupportedCommands : AppCommand()
     data class SetAutoRoute(val enabled: Boolean) : AppCommand()
     data class SetStreaming(val enabled: Boolean) : AppCommand()
@@ -101,6 +105,9 @@ object AppControlAgent {
         ) {
             return AppCommand.ShowDisabledModels
         }
+
+        // Full model inventory inspection / video-model detection (e.g. "检测一下所有模型，看哪个能做视频，全部解析一遍给我")
+        detectInspectModelsCommand(lower)?.let { return it }
 
         // Pure capability/how-to questions should never execute mutations
         if (PURE_QUESTION_GUARDS.any { lower.contains(it) }) return null
@@ -318,8 +325,42 @@ object AppControlAgent {
         return regex.find(m)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
     }
 
+    private fun detectInspectModelsCommand(lower: String): AppCommand.InspectAllModels? {
+        if (!lower.contains("模型")) return null
+        // Never hijack actual video creation or how-to/external knowledge questions
+        val rejectTerms = listOf(
+            "为什么", "如何", "怎么部署", "怎么申请", "怎么注册", "怎么用", "训练",
+            "什么是", "介绍一下", "价格", "多少钱", "费用", "收费", "开源下载", "教程",
+            "不要用", "禁用", "屏蔽", "拉黑", "解禁", "释放", "恢复", "放出来", "小黑屋"
+        )
+        if (rejectTerms.any { lower.contains(it) }) return null
+
+        val probeVerbs = listOf("检测", "测试", "体检", "探测", "扫描", "刷新", "测一下", "验一下")
+        val inspectVerbs = listOf("解析", "分析", "查看", "看看", "列出", "清单", "列表", "检查", "盘点", "汇总", "总结", "说明", "干嘛", "做什么", "用途", "都有哪些", "有哪些", "有什么")
+        val allScopeTerms = listOf("所有模型", "全部模型", "全模型", "模型列表", "模型清单", "每个模型", "全部解析", "全部列出", "所有接口")
+        val videoAskTerms = listOf("哪个模型能", "哪些模型能", "哪个模型可以", "哪些模型可以", "哪个模型支持", "哪些模型支持", "有没有能做视频", "有没有视频模型", "哪个能做视频", "哪个可以做视频", "能做视频的模型", "制作视频的模型", "生成视频的模型", "支持视频的模型")
+
+        val wantsRefresh = probeVerbs.any { lower.contains(it) }
+        val asksVideo = lower.contains("视频") && videoAskTerms.any { lower.contains(it) }
+        val asksAll = allScopeTerms.any { lower.contains(it) } ||
+            ((wantsRefresh || inspectVerbs.any { lower.contains(it) }) &&
+                (lower.contains("所有") || lower.contains("全部") || lower.contains("每个") || lower.contains("都有") || lower.contains("列表")))
+        val asksPurpose = (lower.contains("做什么") || lower.contains("干嘛") || lower.contains("用途") || lower.contains("解析")) &&
+            (lower.contains("哪个") || lower.contains("哪些") || lower.contains("全部") || lower.contains("所有") || lower.contains("模型"))
+        val asksMyModels = (lower.contains("我") || lower.contains("app") || lower.contains("软件") || lower.contains("当前") || lower.contains("现在")) &&
+            (lower.contains("有哪些模型") || lower.contains("有什么模型") || lower.contains("有哪些可用模型"))
+
+        if (!asksAll && !asksVideo && !asksPurpose && !asksMyModels) return null
+        val focusVideoOnly = asksVideo && !asksAll && !asksPurpose && !lower.contains("全部") && !lower.contains("所有")
+        return AppCommand.InspectAllModels(
+            focusVideoOnly = focusVideoOnly,
+            refreshOnline = wantsRefresh
+        )
+    }
+
     const val SUPPORTED_COMMANDS_SUMMARY: String = """我已具备本地自控权限，你可以直接在**对话框或语音通话**里对我说：
 
+• **全量模型检测与解析**：「检测所有模型」「帮我看看哪个模型能做视频」「解析所有模型的用途」「看看我有哪些可用模型」
 • **模型屏蔽/恢复**：「把 gemini 3.0 以下的模型全部禁用」「以后不要用 gemini-2.0-flash」「恢复 gemini」「把小黑屋所有模型放出来」「看看哪些模型被禁用了」
 • **路由与输出**：「打开/关闭万阳路由」「打开/关闭流式输出」「显示/隐藏思考过程」
 • **语音与识别**：「打开/关闭自动播报」「语速调慢/调快/设为1.2」「音调低一点/正常」「切换本机语音播报」「语音识别切换到本地/系统」

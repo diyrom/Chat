@@ -34,12 +34,15 @@ import com.example.data.repository.ChatRepository
 import com.example.routing.AppCommand
 import com.example.routing.AppControlAgent
 import com.example.routing.AutoModelRouter
+import com.example.routing.ModelCatalogInspector
 import com.example.routing.ModelHealthManager
 import com.example.routing.ModelHealthRecord
 import com.example.routing.ModelHealthStatus
+import com.example.routing.ProviderRefreshSummary
 import com.example.routing.RecheckInterval
 import com.example.routing.RouteCandidate
 import com.example.routing.RouteTaskType
+import com.example.service.StreamingForegroundService
 import com.example.data.model.ApiProtocol
 import com.example.call.LiveCallController
 import com.example.call.LiveCallMode
@@ -349,6 +352,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     fun deleteConversation(id: String) {
         activeStreamJobs.remove(id)?.cancel()
         removeActiveStream(id)
+        syncStreamingForegroundService()
         viewModelScope.launch {
             val deletedMessages = repository.getMessagesOnce(id)
             val remainingMessages = repository.getMessagesExcludingConversation(id)
@@ -1086,6 +1090,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         val convId = _uiState.value.currentConversationId ?: return
         activeStreamJobs.remove(convId)?.cancel()
         removeActiveStream(convId)
+        syncStreamingForegroundService()
     }
 
     private fun updateActiveStream(
@@ -1133,6 +1138,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 return@update st
             }
             st.copy(activeStreams = st.activeStreams - conversationId)
+        }
+    }
+
+    private fun syncStreamingForegroundService() {
+        val count = activeStreamJobs.size
+        if (count > 0) {
+            StreamingForegroundService.startOrUpdate(getApplication(), count)
+        } else {
+            StreamingForegroundService.stop(getApplication())
         }
     }
 
@@ -1262,11 +1276,27 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
                         coroutineScope {
                             val collectJob = launch {
+                                val effectiveSystemPrompt = buildString {
+                                    if (prefs.globalSystemPrompt.isNotBlank()) {
+                                        append(prefs.globalSystemPrompt.trim())
+                                    }
+                                    val latestUserPrompt = history.lastOrNull { it.role == "user" }?.content.orEmpty()
+                                    if (ModelCatalogInspector.shouldInjectInventoryContext(latestUserPrompt)) {
+                                        val inv = ModelCatalogInspector.buildCompactInventoryContext(
+                                            providers = _uiState.value.providers,
+                                            healthRecords = healthManager.records.value
+                                        )
+                                        if (inv.isNotBlank()) {
+                                            if (isNotEmpty()) append("\n\n")
+                                            append(inv)
+                                        }
+                                    }
+                                }
                                 AiApiClient.streamChat(
                                     provider = candidate.provider,
                                     model = candidate.model,
                                     history = agentHistory,
-                                    systemPrompt = prefs.globalSystemPrompt,
+                                    systemPrompt = effectiveSystemPrompt,
                                     streamEnabled = prefs.streamingEnabled,
                                     fastFail = canFastFail && round == 1
                                 ).collect { event ->
@@ -1560,6 +1590,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 }
                 removeActiveStream(conversationId, expectedMessageId = assistantMsgId)
                 activeStreamJobs.remove(conversationId, coroutineContext[Job])
+                syncStreamingForegroundService()
 
                 // Auto-detect AI full-file (<<<FILE:...>>>) and surgical (<<<PATCH:...>>>) edits and repack ZIP
                 val filePatches = WorkspaceManager.parseFilePatches(rawParsedContent)
@@ -1598,6 +1629,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             }
         }
         activeStreamJobs[conversationId] = job
+        syncStreamingForegroundService()
     }
 
     private fun submitVideoFromChat(
@@ -1939,8 +1971,92 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun executeAppCommand(prompt: String, command: AppCommand) {
+        if (command is AppCommand.InspectAllModels) {
+            handleInspectAllModelsCommand(prompt, command)
+            return
+        }
         val reply = applyAppCommand(command)
         replyLocallyAsWanyang(prompt, reply, autoSpeak = false)
+    }
+
+    private fun handleInspectAllModelsCommand(prompt: String, command: AppCommand.InspectAllModels) {
+        viewModelScope.launch {
+            val state = _uiState.value
+            val provider = state.activeProvider ?: state.providers.firstOrNull()
+            val convId = ensureConversation(
+                titleHint = if (command.focusVideoOnly) "视频模型检测" else "全量模型检测",
+                providerId = provider?.id ?: "local_wanyang",
+                modelName = "万阳·自检"
+            )
+            val now = System.currentTimeMillis()
+            val userMsg = MessageEntity(
+                id = UUID.randomUUID().toString(),
+                conversationId = convId,
+                role = "user",
+                content = prompt,
+                timestamp = now
+            )
+            val assistantId = UUID.randomUUID().toString()
+            val initialProviders = _uiState.value.providers
+            val placeholderText = if (command.refreshOnline) {
+                "正在直连已配置的接口刷新 `/models` 列表并解析全部模型用途…"
+            } else {
+                ModelCatalogInspector.buildFullCatalogReport(
+                    providers = initialProviders,
+                    healthRecords = healthManager.records.value,
+                    focusVideoOnly = command.focusVideoOnly
+                )
+            }
+            val assistantMsg = MessageEntity(
+                id = assistantId,
+                conversationId = convId,
+                role = "assistant",
+                content = placeholderText,
+                modelUsed = "万阳·模型检测",
+                timestamp = now + 1
+            )
+            repository.upsertMessage(userMsg)
+            repository.upsertMessage(assistantMsg)
+            repository.touchConversation(convId, provider?.id ?: "local_wanyang", "万阳·模型检测")
+
+            if (command.refreshOnline) {
+                val ready = initialProviders.filter { it.hasKeyOrLocal }
+                val summaries = mutableListOf<ProviderRefreshSummary>()
+                for (p in ready) {
+                    val res = kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                        AiApiClient.testConnection(p)
+                    } ?: ConnectionTestResult(ok = false, latencyMs = 12_000L, message = "连接超时")
+                    var addedCount = 0
+                    if (res.ok && res.discoveredModels.isNotEmpty()) {
+                        val merged = (p.availableModels + res.discoveredModels)
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                        addedCount = (merged.size - p.availableModels.distinct().size).coerceAtLeast(0)
+                        if (addedCount > 0) {
+                            repository.saveProvider(p.copy(availableModels = merged))
+                        }
+                    }
+                    summaries.add(
+                        ProviderRefreshSummary(
+                            providerId = p.id,
+                            ok = res.ok,
+                            latencyMs = res.latencyMs,
+                            message = res.message,
+                            addedCount = addedCount
+                        )
+                    )
+                }
+                val updatedProviders = repository.providersFlow.first()
+                val report = ModelCatalogInspector.buildFullCatalogReport(
+                    providers = updatedProviders,
+                    healthRecords = healthManager.records.value,
+                    refreshSummaries = summaries,
+                    focusVideoOnly = command.focusVideoOnly
+                )
+                repository.updateMessage(assistantMsg.copy(content = report))
+            }
+        }
     }
 
     private fun applyAppCommand(command: AppCommand): String {
@@ -1949,6 +2065,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         val providerNames = providers.associate { it.id to it.name }
 
         return when (command) {
+            is AppCommand.InspectAllModels -> ModelCatalogInspector.buildFullCatalogReport(
+                providers = providers,
+                healthRecords = healthManager.records.value,
+                focusVideoOnly = command.focusVideoOnly
+            )
             is AppCommand.ShowSupportedCommands -> AppControlAgent.SUPPORTED_COMMANDS_SUMMARY
             is AppCommand.DisableBelowVersion -> {
                 val matches = mutableListOf<Pair<String, String>>()
@@ -2378,7 +2499,14 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val appCmd = AppControlAgent.detectCommand(userPrompt)
             if (appCmd != null) {
                 val reply = applyAppCommand(appCmd)
-                val spoken = reply.replace(Regex("[*`#•]"), "").trim()
+                val spoken = if (appCmd is AppCommand.InspectAllModels) {
+                    ModelCatalogInspector.buildSpokenSummary(
+                        providers = _uiState.value.providers,
+                        healthRecords = healthManager.records.value
+                    )
+                } else {
+                    reply.replace(Regex("[*`#•]"), "").trim()
+                }
                 val convId = ensureConversation(
                     titleHint = if (needsVision) "实时视频识别通话" else "实时语音通话",
                     providerId = _uiState.value.activeProvider?.id ?: "wanyang_control",
@@ -2845,6 +2973,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        StreamingForegroundService.stop(getApplication())
         liveCallController.endCall()
         sttCoordinator.sherpaManager.releaseRecognizer()
         ttsManager.release()
