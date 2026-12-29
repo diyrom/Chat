@@ -51,6 +51,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
     val ttsState by viewModel.ttsState.collectAsStateWithLifecycle()
     val sherpaState by viewModel.sherpaState.collectAsStateWithLifecycle()
     val sttRuntimeStatus by viewModel.sttRuntimeStatus.collectAsStateWithLifecycle()
+    val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
     val liveCallState by viewModel.liveCallState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var showYuyiSplash by rememberSaveable { mutableStateOf(true) }
@@ -174,6 +175,10 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onCheckSherpaUpdate = viewModel::checkSherpaModelUpdate,
                         onCancelSherpaDownload = viewModel::cancelSherpaDownload,
                         onDeleteSherpaModel = viewModel::deleteSherpaModel,
+                        appUpdateState = appUpdateState,
+                        onSaveAppUpdateConfig = viewModel::updateAppUpdateConfig,
+                        onCheckAppUpdate = { url -> viewModel.checkAppUpdateManual(url) },
+                        onDownloadAndInstallUpdate = viewModel::downloadAndInstallAppUpdate,
                         onClearAllHistory = viewModel::clearAllHistory
                     )
                 }

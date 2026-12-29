@@ -69,6 +69,66 @@ class AppControlAndAutoDisableTest {
     }
 
     @Test
+    fun sevenDayQuarantineLocksWithoutDailyProbingAndRelocksAfterDayEightFailure() {
+        var now = localTimeMs(2026, Calendar.DECEMBER, 1, 8, 0)
+        val store = MemoryPersistence()
+        val mgr = ModelHealthManager(store, clock = { now })
+
+        // Fail 3 spaced times per day across 6 distinct days: pauses daily, NOT 7-day locked yet
+        repeat(6) { dayOffset ->
+            listOf(9, 12, 15).forEach { hour ->
+                now = localTimeMs(2026, Calendar.DECEMBER, 1 + dayOffset, hour, 0)
+                mgr.recordFailure("p1", "legacy-model", "模型不存在 (404)")
+            }
+            assertEquals(ModelHealthStatus.DAILY_PAUSED, mgr.getRecord("p1", "legacy-model")?.status(now))
+            assertFalse(mgr.getRecord("p1", "legacy-model")!!.inSevenDayCycle)
+        }
+
+        // Day 7: 3rd spaced failure locks model straight into 7-day quarantine
+        listOf(9, 12, 15).forEach { hour ->
+            now = localTimeMs(2026, Calendar.DECEMBER, 7, hour, 0)
+            mgr.recordFailure("p1", "legacy-model", "模型不存在 (404)")
+        }
+        val locked = mgr.getRecord("p1", "legacy-model")!!
+        assertTrue(locked.inSevenDayCycle)
+        assertFalse(locked.permanentlyDisabled)
+        assertEquals(7, locked.failedDays)
+        assertEquals(ModelHealthStatus.QUARANTINED, locked.status(now))
+        assertEquals(ModelHealthManager.SEVEN_DAYS_MS, locked.remainingMs(now))
+
+        // During Days 1..6 of the quarantine, it MUST stay asleep and NEVER be returned for daily recheck
+        listOf(1L, 2L, 4L, 6L).forEach { day ->
+            val during = now + day * ModelHealthManager.DAY_MS
+            val reloaded = ModelHealthManager(store, clock = { during })
+            assertEquals(ModelHealthStatus.QUARANTINED, reloaded.getRecord("p1", "legacy-model")?.status(during))
+            assertTrue(reloaded.getModelsDueForRecheck(ModelHealthManager.DAY_MS, during).isEmpty())
+        }
+
+        // Day 8 (after full 7 days expire): wakes up for spaced retest
+        val day8Start = now + ModelHealthManager.SEVEN_DAYS_MS + ModelHealthManager.MINUTE_MS
+        val day8Mgr = ModelHealthManager(store, clock = { day8Start })
+        assertEquals(ModelHealthStatus.DUE_RECHECK, day8Mgr.getRecord("p1", "legacy-model")?.status(day8Start))
+        assertEquals(1, day8Mgr.getModelsDueForRecheck(ModelHealthManager.DAY_MS, day8Start).size)
+
+        // Failing 3 spaced slots on Day 8 re-locks it for another 7 full days
+        var retestTime = day8Start
+        val cycleMgr = ModelHealthManager(store, clock = { retestTime })
+        repeat(3) { idx ->
+            retestTime = day8Start + idx * (3L * ModelHealthManager.HOUR_MS)
+            cycleMgr.recordFailure("p1", "legacy-model", "模型不存在 (404)")
+        }
+        val relocked = cycleMgr.getRecord("p1", "legacy-model")!!
+        assertTrue(relocked.inSevenDayCycle)
+        assertEquals(ModelHealthStatus.QUARANTINED, relocked.status(retestTime))
+        assertEquals(ModelHealthManager.SEVEN_DAYS_MS, relocked.remainingMs(retestTime))
+        assertTrue(cycleMgr.getModelsDueForRecheck(ModelHealthManager.DAY_MS, retestTime + ModelHealthManager.DAY_MS).isEmpty())
+
+        // A later real success clears the entire quarantine record
+        assertTrue(cycleMgr.recordSuccess("p1", "legacy-model"))
+        assertNull(cycleMgr.getRecord("p1", "legacy-model"))
+    }
+
+    @Test
     fun manualDisablePermanentlyExcludesModelFromRouterAndAutoRecheck() {
         val now = localTimeMs(2026, Calendar.DECEMBER, 28, 10, 0)
         val store = MemoryPersistence()

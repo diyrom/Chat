@@ -106,13 +106,13 @@ fun ModelHealthSheet(
     }
 
     val cooldownCount = remember(sortedRecords, now) {
-        sortedRecords.count { it.status(now) == ModelHealthStatus.COOLDOWN }
-    }
-    val pausedCount = remember(sortedRecords, now) {
         sortedRecords.count {
             val s = it.status(now)
-            s == ModelHealthStatus.DAILY_PAUSED || s == ModelHealthStatus.QUARANTINED
+            s == ModelHealthStatus.COOLDOWN || s == ModelHealthStatus.DAILY_PAUSED
         }
+    }
+    val quarantinedCount = remember(sortedRecords, now) {
+        sortedRecords.count { it.status(now) == ModelHealthStatus.QUARANTINED }
     }
     val disabledCount = remember(sortedRecords, now) {
         sortedRecords.count { it.status(now) == ModelHealthStatus.DISABLED }
@@ -184,7 +184,7 @@ fun ModelHealthSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "单日间隔≥2小时失败3次后今日停用，次日自动分时段复测3次；手动禁用永不调用",
+                        text = "连续7天不可用直接禁用7天，第8天起再按间隔复测，仍失败再禁7天；手动禁用永不复测",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -227,8 +227,8 @@ fun ModelHealthSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    HealthStatPill("冷冻中", cooldownCount, StatusAmber, Modifier.weight(1f))
-                    HealthStatPill("今日停用", pausedCount, MaterialTheme.colorScheme.error, Modifier.weight(1f))
+                    HealthStatPill("冷却/今停", cooldownCount, StatusAmber, Modifier.weight(1f))
+                    HealthStatPill("7天禁用", quarantinedCount, MaterialTheme.colorScheme.error, Modifier.weight(1f))
                     HealthStatPill("手动禁用", disabledCount, MaterialTheme.colorScheme.outline, Modifier.weight(1f))
                     HealthStatPill("待复测", dueCount, MaterialTheme.colorScheme.primary, Modifier.weight(1f))
                 }
@@ -397,8 +397,10 @@ fun ModelHealthSheet(
                                                     } else {
                                                         "${providerNames[record.providerId] ?: "未知接口"} · 手动禁用（历史失败 ${record.failureCount} 次）"
                                                     }
+                                                ModelHealthStatus.QUARANTINED ->
+                                                    "${providerNames[record.providerId] ?: "未知接口"} · 7天禁用中（剩余 $remaining，到期第8天复测）"
                                                 else ->
-                                                    "${providerNames[record.providerId] ?: "未知接口"} · 今日已测 $dailySlots/${ModelHealthManager.MAX_DAILY_SPACED_FAILURES} · 累计失败 ${record.failureCount} 次"
+                                                    "${providerNames[record.providerId] ?: "未知接口"} · 连续失败 ${record.failedDays.coerceAtLeast(1)}/${ModelHealthManager.SEVEN_DAY_QUARANTINE_DAYS} 天 · 今日 $dailySlots/${ModelHealthManager.MAX_DAILY_SPACED_FAILURES}"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant

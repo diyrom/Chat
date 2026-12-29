@@ -25,20 +25,25 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -79,6 +84,8 @@ import com.example.tts.TtsToneStyle
 import com.example.tts.TtsUiState
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.ThemeMode
+import com.example.update.AppUpdateUiState
+import com.example.update.AppUpdater
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -116,6 +123,10 @@ fun SettingsScreen(
     onCheckSherpaUpdate: () -> Unit,
     onCancelSherpaDownload: () -> Unit,
     onDeleteSherpaModel: () -> Unit,
+    appUpdateState: AppUpdateUiState,
+    onSaveAppUpdateConfig: (url: String, autoCheck: Boolean) -> Unit,
+    onCheckAppUpdate: (url: String) -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit,
     onClearAllHistory: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -128,6 +139,8 @@ fun SettingsScreen(
     var ttsVoice by remember(preferences.ttsApiVoice) { mutableStateOf(preferences.ttsApiVoice) }
     var ttsApiKey by remember { mutableStateOf("") }
     var showTtsKey by remember { mutableStateOf(false) }
+    var updateUrlInput by remember(preferences.appUpdateUrl) { mutableStateOf(preferences.appUpdateUrl) }
+    var showUpdateGuide by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -697,6 +710,193 @@ fun SettingsScreen(
                             Icon(Icons.Rounded.Save, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("保存")
+                        }
+                    }
+                }
+            }
+
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("软件更新", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            Text(
+                                text = "当前 v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("启动时自动检测更新", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "每 12 小时静默检测一次，有新版本会提醒你一键更新",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = preferences.autoCheckAppUpdate,
+                                onCheckedChange = { checked ->
+                                    onSaveAppUpdateConfig(updateUrlInput, checked)
+                                },
+                                modifier = Modifier.testTag("auto_update_switch")
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = updateUrlInput,
+                            onValueChange = { updateUrlInput = it },
+                            label = { Text("更新源地址（支持 GitHub 仓库或自定义 URL）") },
+                            placeholder = { Text(AppUpdater.DEFAULT_UPDATE_URL) },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("update_url_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onSaveAppUpdateConfig(updateUrlInput, preferences.autoCheckAppUpdate) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("保存地址")
+                            }
+                            Button(
+                                onClick = { onCheckAppUpdate(updateUrlInput) },
+                                enabled = !appUpdateState.isChecking && !appUpdateState.isDownloading,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("check_update_button")
+                            ) {
+                                if (appUpdateState.isChecking) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (appUpdateState.isChecking) "检测中…" else "检查更新")
+                            }
+                        }
+
+                        if (appUpdateState.isDownloading) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (appUpdateState.totalBytes > 0L) {
+                                    LinearProgressIndicator(
+                                        progress = { appUpdateState.downloadProgress },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                                val mbDone = appUpdateState.downloadedBytes / (1024f * 1024f)
+                                val mbTotal = appUpdateState.totalBytes / (1024f * 1024f)
+                                Text(
+                                    text = if (appUpdateState.totalBytes > 0L) {
+                                        String.format("正在下载更新包：%.1f / %.1f MB (%d%%)", mbDone, mbTotal, (appUpdateState.downloadProgress * 100).toInt())
+                                    } else {
+                                        String.format("正在下载更新包：%.1f MB", mbDone)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        appUpdateState.availableUpdate?.let { rel ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "发现新版本 v${rel.versionName}（${rel.sourceKind.label}）",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    if (rel.changelog.isNotBlank()) {
+                                        Text(
+                                            text = rel.changelog.take(260),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                                        )
+                                    }
+                                    Button(
+                                        onClick = onDownloadAndInstallUpdate,
+                                        enabled = !appUpdateState.isDownloading,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("install_update_button")
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            when {
+                                                appUpdateState.isDownloading -> "下载中…"
+                                                appUpdateState.downloadedApkPath != null -> "立即安装 v${rel.versionName}"
+                                                else -> "一键下载并安装 v${rel.versionName}"
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (appUpdateState.statusMessage.isNotBlank() && appUpdateState.availableUpdate == null) {
+                            Text(
+                                text = appUpdateState.statusMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        appUpdateState.errorMessage?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { showUpdateGuide = !showUpdateGuide },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Text(if (showUpdateGuide) "收起配置说明" else "查看 GitHub / 自建服务器配置说明")
+                        }
+                        AnimatedVisibility(visible = showUpdateGuide) {
+                            Text(
+                                text = "• 推荐（零额外上传）：填 GitHub 仓库地址（如 用户名/仓库名 或 https://github.com/用户名/仓库名），推送到 GitHub 后发布 Release 并上传 APK 即可自动检测。\n" +
+                                    "• 自建服务器兜底：默认检测 ${AppUpdater.DEFAULT_UPDATE_URL}version.json，包含字段 versionCode、versionName、apkUrl、changelog。\n" +
+                                    "• 注意：新旧安装包需使用同一签名才能直接覆盖安装，保留全部数据。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

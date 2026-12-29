@@ -13,8 +13,8 @@ enum class ModelHealthStatus(val label: String) {
     HEALTHY("正常"),
     COOLDOWN("冷冻中"),
     DAILY_PAUSED("今日停用·明日复测"),
-    QUARANTINED("小黑屋"),
-    DUE_RECHECK("待复检"),
+    QUARANTINED("7天禁用"),
+    DUE_RECHECK("待复测"),
     DISABLED("手动禁用")
 }
 
@@ -48,13 +48,19 @@ data class ModelHealthRecord(
     val permanentlyDisabled: Boolean = false,
     val dailySlotDate: String = "",
     val dailySlotFailures: Int = 0,
-    val lastDailySlotAt: Long = 0L
+    val lastDailySlotAt: Long = 0L,
+    val failedDays: Int = 0,
+    val inSevenDayCycle: Boolean = false
 ) {
     fun status(nowMs: Long = System.currentTimeMillis()): ModelHealthStatus {
         if (permanentlyDisabled) return ModelHealthStatus.DISABLED
         if (failureCount <= 0) return ModelHealthStatus.HEALTHY
+        // Active 7-day quarantine stays asleep for all 7 days — never wake up daily to save resources.
+        if (inSevenDayCycle && cooldownUntil > nowMs) {
+            return ModelHealthStatus.QUARANTINED
+        }
         val today = ModelHealthManager.formatLocalDate(nowMs)
-        // New calendar day: spaced daily cap resets while cumulative failureCount is preserved.
+        // New calendar day (outside active 7-day quarantine): spaced daily slots reset for up to 3 retests.
         if (dailySlotDate.isNotEmpty() && dailySlotDate != today) {
             return ModelHealthStatus.DUE_RECHECK
         }
@@ -62,13 +68,7 @@ data class ModelHealthRecord(
         if (dailySlotFailures >= ModelHealthManager.MAX_DAILY_SPACED_FAILURES && dailySlotDate == today) {
             return ModelHealthStatus.DAILY_PAUSED
         }
-        return if (failureCount >= ModelHealthManager.QUARANTINE_FAILURE_THRESHOLD ||
-            lastCooldownDurationMs >= ModelHealthManager.SEVEN_DAYS_MS
-        ) {
-            ModelHealthStatus.QUARANTINED
-        } else {
-            ModelHealthStatus.COOLDOWN
-        }
+        return ModelHealthStatus.COOLDOWN
     }
 
     fun effectiveDailySlots(nowMs: Long = System.currentTimeMillis()): Int {
@@ -94,6 +94,8 @@ data class ModelHealthRecord(
         put("dailySlotDate", dailySlotDate)
         put("dailySlotFailures", dailySlotFailures)
         put("lastDailySlotAt", lastDailySlotAt)
+        put("failedDays", failedDays)
+        put("inSevenDayCycle", inSevenDayCycle)
     }
 
     companion object {
@@ -103,6 +105,15 @@ data class ModelHealthRecord(
             if (providerId.isBlank() || model.isBlank()) return null
             val key = obj.optString("key").ifBlank { ModelHealthManager.makeKey(providerId, model) }
             val lastFail = obj.optLong("lastFailureAt", 0L)
+            val savedCooldownDur = obj.optLong("lastCooldownDurationMs", 0L)
+            val savedFailedDays = obj.optInt(
+                "failedDays",
+                if (obj.optInt("failureCount", 0) > 0) 1 else 0
+            )
+            val savedSevenDay = obj.optBoolean(
+                "inSevenDayCycle",
+                savedCooldownDur >= ModelHealthManager.SEVEN_DAYS_MS
+            )
             return ModelHealthRecord(
                 key = key,
                 providerId = providerId,
@@ -110,14 +121,16 @@ data class ModelHealthRecord(
                 failureCount = obj.optInt("failureCount", 0),
                 lastFailureAt = lastFail,
                 cooldownUntil = obj.optLong("cooldownUntil", 0L),
-                lastCooldownDurationMs = obj.optLong("lastCooldownDurationMs", 0L),
+                lastCooldownDurationMs = savedCooldownDur,
                 lastError = obj.optString("lastError"),
                 lastProbeAt = obj.optLong("lastProbeAt", 0L),
                 firstFailureAt = obj.optLong("firstFailureAt", lastFail),
                 permanentlyDisabled = obj.optBoolean("permanentlyDisabled", false),
                 dailySlotDate = obj.optString("dailySlotDate"),
                 dailySlotFailures = obj.optInt("dailySlotFailures", 0),
-                lastDailySlotAt = obj.optLong("lastDailySlotAt", 0L)
+                lastDailySlotAt = obj.optLong("lastDailySlotAt", 0L),
+                failedDays = savedFailedDays,
+                inSevenDayCycle = savedSevenDay
             )
         }
     }
@@ -129,15 +142,13 @@ interface HealthPersistence {
 }
 
 /**
- * Persistent escalating cooldown & daily spaced-retest circuit breaker:
- * - Automatic failures NEVER permanently disable a model.
- * - Cumulative [ModelHealthRecord.failureCount] is preserved until a real call/probe succeeds.
- * - Rapid bursts within 2 hours do NOT consume multiple daily slots.
- * - After 3 spaced failures (>= 2 hours apart) on the same calendar day, the model pauses until
- *   midnight tonight ([ModelHealthStatus.DAILY_PAUSED]).
- * - The next calendar day (Day 2, Day 3, ..., Day N), daily slots reset to 0 and the model gets
- *   up to 3 spaced retest attempts (>= 2 hours apart) again until it finally recovers.
- * - [ModelHealthStatus.DISABLED] is reserved strictly for explicit USER manual disables.
+ * Streamlined 7-day escalating cooldown & manual-disable circuit breaker:
+ * - [ModelHealthStatus.DISABLED] is reserved strictly for explicit USER manual disables (never auto-retested).
+ * - Days 1–6: rapid bursts within 2h count as 1 slot; 3 spaced failures pause until tomorrow.
+ * - Day 7 (after failing across 7 distinct days without recovering): pause straight for 7 FULL DAYS
+ *   ([ModelHealthStatus.QUARANTINED]) — no daily probing during those 7 days.
+ * - Day 8+: after the 7-day pause expires, retest up to 3 spaced times under the original rule;
+ *   if it still fails, lock it back for another 7 full days. Repeats until a call/probe succeeds.
  */
 class ModelHealthManager(
     private val persistence: HealthPersistence,
@@ -152,7 +163,7 @@ class ModelHealthManager(
         val key = makeKey(providerId, model)
         val now = clock()
         val prev = _records.value[key]
-        // Preserve explicit user manual disable.
+        // Preserve explicit user manual disable forever (never auto-retest).
         if (prev?.permanentlyDisabled == true) {
             return prev
         }
@@ -168,24 +179,35 @@ class ModelHealthManager(
         val nextSlots = if (countsAsNewSlot) prevSlots + 1 else prevSlots
         val nextSlotAt = if (countsAsNewSlot) now else prevSlotAt
 
-        val pauseUntilTomorrow = nextSlots >= MAX_DAILY_SPACED_FAILURES
-        val escalatingMs = computeCooldownDurationMs(nextFailures, is404)
-        val cooldownUntil = if (pauseUntilTomorrow) {
-            nextLocalMidnightMs(now)
-        } else {
-            // Keep spaced retests at least 2 hours apart once the model enters multi-day tracking.
-            val spacedMs = if (countsAsNewSlot && prev != null && prev.failureCount >= MAX_DAILY_SPACED_FAILURES) {
-                maxOf(MIN_SLOT_GAP_MS, escalatingMs.coerceAtMost(SIX_HOURS_MS))
-            } else {
-                escalatingMs.coerceAtMost(nextLocalMidnightMs(now) - now).coerceAtLeast(MINUTE_MS)
+        val nextFailedDays = when {
+            prev == null -> 1
+            !sameDay -> prev.failedDays.coerceAtLeast(1) + 1
+            else -> prev.failedDays.coerceAtLeast(1)
+        }
+        val wasSevenDayCycle = prev?.inSevenDayCycle == true
+        val hitDailyCap = nextSlots >= MAX_DAILY_SPACED_FAILURES
+        val enterSevenDayQuarantine = hitDailyCap &&
+            (wasSevenDayCycle || nextFailedDays >= SEVEN_DAY_QUARANTINE_DAYS)
+        val nextInSevenDayCycle = wasSevenDayCycle || enterSevenDayQuarantine
+
+        val cooldownUntil = when {
+            enterSevenDayQuarantine -> now + SEVEN_DAYS_MS
+            hitDailyCap -> nextLocalMidnightMs(now)
+            else -> {
+                val escalatingMs = computeCooldownDurationMs(nextFailures, is404)
+                val spacedMs = if (countsAsNewSlot && prev != null && prev.failureCount >= MAX_DAILY_SPACED_FAILURES) {
+                    maxOf(MIN_SLOT_GAP_MS, escalatingMs.coerceAtMost(SIX_HOURS_MS))
+                } else {
+                    escalatingMs.coerceAtMost(nextLocalMidnightMs(now) - now).coerceAtLeast(MINUTE_MS)
+                }
+                now + spacedMs
             }
-            now + spacedMs
         }
         val finalDurationMs = (cooldownUntil - now).coerceAtLeast(MINUTE_MS)
-        val summaryError = if (pauseUntilTomorrow) {
-            "${errorMessage.take(110)}（今日已停用，明日分时段复测）"
-        } else {
-            errorMessage.take(160)
+        val summaryError = when {
+            enterSevenDayQuarantine -> "${errorMessage.take(100)}（已禁用7天，第8天起按间隔复测）"
+            hitDailyCap -> "${errorMessage.take(110)}（今日已停用，明日分时段复测）"
+            else -> errorMessage.take(160)
         }
 
         val record = ModelHealthRecord(
@@ -202,7 +224,9 @@ class ModelHealthManager(
             permanentlyDisabled = false,
             dailySlotDate = today,
             dailySlotFailures = nextSlots,
-            lastDailySlotAt = nextSlotAt
+            lastDailySlotAt = nextSlotAt,
+            failedDays = nextFailedDays,
+            inSevenDayCycle = nextInSevenDayCycle
         )
         val updated = _records.value.toMutableMap().apply { put(key, record) }
         _records.value = updated
@@ -330,8 +354,8 @@ class ModelHealthManager(
     /**
      * Returns models eligible for spaced automatic rechecks.
      * - Manually disabled models are NEVER auto-rechecked.
+     * - Models in an active 7-day quarantine stay asleep for all 7 days (only checked on Day 8+).
      * - Models already paused for the rest of today ([ModelHealthStatus.DAILY_PAUSED]) wait until tomorrow.
-     * - On a new day (or after a >= 2h cooldown expires), up to 3 spaced checks run that day.
      */
     fun getModelsDueForRecheck(
         recheckIntervalMs: Long,
@@ -341,19 +365,19 @@ class ModelHealthManager(
         val today = formatLocalDate(nowMs)
         return _records.value.values
             .filterNot { it.permanentlyDisabled }
+            .filterNot { it.inSevenDayCycle && it.cooldownUntil > nowMs }
             .filter { rec ->
                 if (rec.dailySlotDate == today && rec.dailySlotFailures >= MAX_DAILY_SPACED_FAILURES) {
                     return@filter false
                 }
-                val newDayReady = rec.dailySlotDate.isNotEmpty() && rec.dailySlotDate != today
+                val newDayReady = !rec.inSevenDayCycle &&
+                    rec.dailySlotDate.isNotEmpty() &&
+                    rec.dailySlotDate != today
                 val expired = rec.cooldownUntil <= nowMs
                 val gapOk = rec.dailySlotDate != today ||
                     rec.lastDailySlotAt == 0L ||
                     (nowMs - rec.lastDailySlotAt) >= MIN_SLOT_GAP_MS
-                val periodicDue = recheckIntervalMs < Long.MAX_VALUE &&
-                    rec.status(nowMs) == ModelHealthStatus.QUARANTINED &&
-                    (nowMs - maxOf(rec.lastProbeAt, rec.lastFailureAt)) >= recheckIntervalMs
-                newDayReady || (expired && gapOk) || periodicDue
+                newDayReady || (expired && gapOk)
             }
             .sortedWith(compareBy<ModelHealthRecord> { it.lastProbeAt }.thenBy { it.cooldownUntil })
             .take(maxBatch)
@@ -387,6 +411,7 @@ class ModelHealthManager(
         const val DAY_MS = 24 * HOUR_MS
         const val SEVEN_DAYS_MS = 7 * DAY_MS
         const val QUARANTINE_FAILURE_THRESHOLD = 5
+        const val SEVEN_DAY_QUARANTINE_DAYS = 7
         const val MAX_DAILY_SPACED_FAILURES = 3
 
         fun makeKey(providerId: String, model: String): String = "$providerId::${model.trim()}"

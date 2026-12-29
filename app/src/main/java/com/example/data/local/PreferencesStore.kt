@@ -15,6 +15,7 @@ import com.example.speech.SttMode
 import com.example.speech.VoiceLanguageMode
 import com.example.tts.TtsEngineType
 import com.example.ui.theme.ThemeMode
+import com.example.update.AppUpdater
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -46,7 +47,11 @@ data class AppPreferences(
     val sttMode: SttMode = SttMode.SHERPA_LOCAL,
     val sherpaDownloadSource: SherpaDownloadSource = SherpaDownloadSource.AUTO_RACE,
     val sherpaCustomUrl: String = "",
-    val sttLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO_ZH_EN
+    val sttLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO_ZH_EN,
+    // App Self-Update Preferences
+    val appUpdateUrl: String = AppUpdater.DEFAULT_UPDATE_URL,
+    val autoCheckAppUpdate: Boolean = true,
+    val lastAppUpdateCheckAt: Long = 0L
 )
 
 class PreferencesStore(private val context: Context) {
@@ -76,6 +81,9 @@ class PreferencesStore(private val context: Context) {
     private val keySherpaSource = stringPreferencesKey("sherpa_download_source")
     private val keySherpaCustomUrl = stringPreferencesKey("sherpa_custom_url")
     private val keySttLanguageMode = stringPreferencesKey("stt_language_mode")
+    private val keyAppUpdateUrl = stringPreferencesKey("app_update_url")
+    private val keyAutoCheckAppUpdate = booleanPreferencesKey("auto_check_app_update")
+    private val keyLastAppUpdateCheckAt = longPreferencesKey("last_app_update_check_at")
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
         AppPreferences(
@@ -113,7 +121,10 @@ class PreferencesStore(private val context: Context) {
             sherpaCustomUrl = prefs[keySherpaCustomUrl].orEmpty(),
             sttLanguageMode = runCatching {
                 VoiceLanguageMode.valueOf(prefs[keySttLanguageMode] ?: VoiceLanguageMode.AUTO_ZH_EN.name)
-            }.getOrDefault(VoiceLanguageMode.AUTO_ZH_EN)
+            }.getOrDefault(VoiceLanguageMode.AUTO_ZH_EN),
+            appUpdateUrl = prefs[keyAppUpdateUrl]?.takeIf { it.isNotBlank() } ?: AppUpdater.DEFAULT_UPDATE_URL,
+            autoCheckAppUpdate = prefs[keyAutoCheckAppUpdate] ?: true,
+            lastAppUpdateCheckAt = prefs[keyLastAppUpdateCheckAt] ?: 0L
         )
     }
 
@@ -208,5 +219,16 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setSttLanguageMode(mode: VoiceLanguageMode) {
         context.dataStore.edit { it[keySttLanguageMode] = mode.name }
+    }
+
+    suspend fun setAppUpdateConfig(url: String, autoCheck: Boolean) {
+        context.dataStore.edit {
+            it[keyAppUpdateUrl] = url.trim().ifBlank { AppUpdater.DEFAULT_UPDATE_URL }
+            it[keyAutoCheckAppUpdate] = autoCheck
+        }
+    }
+
+    suspend fun setLastAppUpdateCheckAt(timestamp: Long) {
+        context.dataStore.edit { it[keyLastAppUpdateCheckAt] = timestamp }
     }
 }

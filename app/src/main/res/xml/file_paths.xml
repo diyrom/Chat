@@ -4,4 +4,5 @@
     <files-path name="attachments" path="attachments/" />
     <files-path name="workspace_exports" path="workspace/exports/" />
     <cache-path name="shared_cache" path="shared/" />
+    <cache-path name="apk_updates" path="updates/" />
 </paths>

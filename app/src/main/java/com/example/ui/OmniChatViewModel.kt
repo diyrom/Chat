@@ -57,6 +57,9 @@ import com.example.tts.TtsPresets
 import com.example.tts.TtsToneStyle
 import com.example.tts.TtsUiState
 import com.example.ui.theme.ThemeMode
+import com.example.update.AppUpdateController
+import com.example.update.AppUpdateUiState
+import com.example.update.AppUpdater
 import com.example.weather.WanyangIdentity
 import com.example.weather.WeatherAssistant
 import com.example.weather.WeatherIntent
@@ -147,6 +150,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     val sherpaState: StateFlow<SherpaModelUiState> = sttCoordinator.sherpaManager.state
     val sttRuntimeStatus: StateFlow<SttRuntimeStatus> = sttCoordinator.status
 
+    val appUpdateController = AppUpdateController(application)
+    val appUpdateState: StateFlow<AppUpdateUiState> = appUpdateController.state
+
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
@@ -171,6 +177,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private var streamingJob: Job? = null
     private val pollingJobs = mutableMapOf<String, Job>()
     private var didAutoRecheckThisSession = false
+    private var didAutoCheckAppUpdateThisSession = false
     private var didRestoreLastConversation = false
     private var didPromptLocationThisSession = false
     private var pendingWeatherPrompt: String? = null
@@ -209,6 +216,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                             selectConversation(prefs.lastConversationId)
                         }
                     }
+                }
+                if (!didAutoCheckAppUpdateThisSession) {
+                    didAutoCheckAppUpdateThisSession = true
+                    maybeAutoCheckAppUpdate(prefs)
                 }
             }
         }
@@ -506,12 +517,60 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     fun recheckAllHealthModels() {
         if (_uiState.value.isProbingHealth) return
-        val targets = healthManager.records.value.values.toList()
+        val now = System.currentTimeMillis()
+        val targets = healthManager.records.value.values.filter {
+            !it.permanentlyDisabled &&
+                !(it.inSevenDayCycle && it.cooldownUntil > now) &&
+                it.status(now) == ModelHealthStatus.DUE_RECHECK
+        }
         if (targets.isEmpty()) {
-            showToast("当前没有需要复检的异常模型")
+            showToast("当前没有到期需要复检的模型（手动禁用与 7 天禁用中的模型不会自动复检）")
             return
         }
         runHealthProbeBatch(targets.take(12), isAuto = false)
+    }
+
+    fun updateAppUpdateConfig(url: String, autoCheck: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setAppUpdateConfig(url, autoCheck)
+            showToast("已保存更新源设置")
+        }
+    }
+
+    fun checkAppUpdateManual(rawUrl: String? = null) {
+        viewModelScope.launch {
+            val prefs = repository.preferencesStore.preferencesFlow.first()
+            val url = (rawUrl ?: prefs.appUpdateUrl).trim().ifBlank { AppUpdater.DEFAULT_UPDATE_URL }
+            if (url != prefs.appUpdateUrl) {
+                repository.preferencesStore.setAppUpdateConfig(url, prefs.autoCheckAppUpdate)
+            }
+            repository.preferencesStore.setLastAppUpdateCheckAt(System.currentTimeMillis())
+            val release = appUpdateController.check(url, silentIfUpToDate = false)
+            if (release != null) {
+                showToast("发现新版本 v${release.versionName}，可点击一键更新")
+            }
+        }
+    }
+
+    fun downloadAndInstallAppUpdate() {
+        val release = appUpdateController.state.value.availableUpdate ?: return
+        viewModelScope.launch {
+            val msg = appUpdateController.downloadAndInstall(release)
+            showToast(msg)
+        }
+    }
+
+    private fun maybeAutoCheckAppUpdate(prefs: AppPreferences) {
+        if (!prefs.autoCheckAppUpdate) return
+        val now = System.currentTimeMillis()
+        if ((now - prefs.lastAppUpdateCheckAt) < AppUpdater.AUTO_CHECK_INTERVAL_MS) return
+        viewModelScope.launch {
+            repository.preferencesStore.setLastAppUpdateCheckAt(now)
+            val release = appUpdateController.check(prefs.appUpdateUrl, silentIfUpToDate = true)
+            if (release != null) {
+                showToast("检测到新版本 v${release.versionName}，可在「设置 → 软件更新」一键更新")
+            }
+        }
     }
 
     private fun maybeRunAutoHealthRecheck(providers: List<ProviderConfig>) {
