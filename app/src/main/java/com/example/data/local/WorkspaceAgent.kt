@@ -17,7 +17,7 @@ sealed class WorkspaceToolCall {
             val range = if (endLine != null) " (${startLine}-${endLine}行)" else if (startLine > 1) " (从${startLine}行起)" else ""
             "读取 $path$range"
         }
-        is SearchCode -> "搜索 \"$query\""
+        is SearchCode -> "搜索 \"${if (query.length > 36) query.take(36) + "…" else query}\""
         ListFiles -> "查看目录清单"
     }
 }
@@ -39,7 +39,56 @@ object WorkspaceAgent {
     const val MAX_READ_LINES = 600
     private const val MAX_TOOL_OUTPUT_CHARS = 24_000
     private const val MAX_SEARCH_HITS = 40
+    private const val MAX_SEARCH_QUERY_LEN = 80
     private const val MAX_SINGLE_FILE_READ_BYTES = 2L * 1024 * 1024 // 2 MB
+
+    /**
+     * Rejects degenerate model-loop search queries like "10000000000000000000..."
+     */
+    fun isDegenerateQuery(raw: String): Boolean {
+        val q = raw.trim()
+        if (q.isEmpty() || q.length > MAX_SEARCH_QUERY_LEN) return true
+        if (Regex("(.)\\1{9,}").containsMatchIn(q)) return true
+        if (q.length >= 16 && q.all { it.isDigit() }) return true
+        return false
+    }
+
+    /**
+     * Fast detector for LLM runaway token-repetition loops (e.g. "00000000..." or repeating the same sentence).
+     */
+    fun detectRunawayRepetition(text: String): Boolean {
+        if (text.length < 60) return false
+        // Check tail window for long identical character run (>= 45 same char in a row, excluding whitespace/separators)
+        val tail = if (text.length > 1600) text.takeLast(1600) else text
+        var runChar = '\u0000'
+        var runCount = 0
+        for (ch in tail) {
+            if (ch == runChar && !ch.isWhitespace() && ch != '-' && ch != '=' && ch != '_' && ch != '*') {
+                runCount++
+                if (runCount >= 45) return true
+            } else {
+                runChar = ch
+                runCount = 1
+            }
+        }
+        // Check if the same 28+ char phrase appears 3+ times in the tail
+        if (tail.length >= 140) {
+            val probeLen = 28
+            val endSlice = tail.takeLast(probeLen)
+            if (endSlice.any { it.isLetterOrDigit() } && !endSlice.all { it == endSlice[0] }) {
+                var idx = 0
+                var hits = 0
+                while (true) {
+                    val found = tail.indexOf(endSlice, idx)
+                    if (found < 0) break
+                    hits++
+                    if (hits >= 4) return true
+                    idx = found + probeLen
+                }
+            }
+        }
+        return false
+    }
 
     private val SEARCHABLE_EXTENSIONS = setOf(
         "kt", "kts", "java", "py", "js", "jsx", "ts", "tsx", "go", "rs",
@@ -124,7 +173,7 @@ object WorkspaceAgent {
 
         COMPACT_SEARCH_REGEX.findAll(text).forEach { m ->
             val q = m.groupValues[1].trim()
-            if (q.isNotBlank()) calls.add(WorkspaceToolCall.SearchCode(q))
+            if (q.isNotBlank() && !isDegenerateQuery(q)) calls.add(WorkspaceToolCall.SearchCode(q))
         }
 
         if (COMPACT_LIST_REGEX.containsMatchIn(text)) {
@@ -149,7 +198,7 @@ object WorkspaceAgent {
             }
             fnName.contains("search") || fnName.contains("grep") || fnName.contains("find") -> {
                 val q = params["query"] ?: params["keyword"] ?: params["pattern"] ?: params["q"] ?: params["text"]
-                if (q.isNullOrBlank()) return null
+                if (q.isNullOrBlank() || isDegenerateQuery(q)) return null
                 WorkspaceToolCall.SearchCode(q.trim())
             }
             fnName.contains("list") || fnName.contains("tree") || fnName.contains("dir") -> {
@@ -247,6 +296,13 @@ object WorkspaceAgent {
     private fun executeSearchCode(projectDir: File, query: String): WorkspaceToolResult {
         val q = query.trim()
         if (q.isEmpty()) return WorkspaceToolResult(WorkspaceToolCall.SearchCode(query), "搜索关键词不能为空", isError = true)
+        if (isDegenerateQuery(q)) {
+            return WorkspaceToolResult(
+                WorkspaceToolCall.SearchCode(q.take(24) + "…"),
+                "搜索关键词无效（过长或疑似重复字符），请改用具体的函数名或文件名。",
+                isError = true
+            )
+        }
         val qLower = q.lowercase()
         val hits = mutableListOf<String>()
         val files = projectDir.walkTopDown()

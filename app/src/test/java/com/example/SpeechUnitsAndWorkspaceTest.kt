@@ -233,4 +233,53 @@ class SpeechUnitsAndWorkspaceTest {
         assertTrue(blocks.any { it is com.example.ui.components.MdBlock.CodeBlock && it.language == "php" && it.title == "core/fix.php" })
         assertTrue(blocks.any { it is com.example.ui.components.MdBlock.CodeBlock && it.title.contains("core/big.php") })
     }
+
+    @Test
+    fun runawayLoopAndDegenerateSearchAreCaughtCleanly() {
+        val spamQuery = "1" + "0".repeat(120)
+        assertTrue(com.example.data.local.WorkspaceAgent.isDegenerateQuery(spamQuery))
+        assertTrue(com.example.data.local.WorkspaceAgent.isDegenerateQuery("a".repeat(90)))
+        assertFalse(com.example.data.local.WorkspaceAgent.isDegenerateQuery("api_localize_images"))
+        assertFalse(com.example.data.local.WorkspaceAgent.isDegenerateQuery("core/bootstrap.php"))
+
+        // Rejected straight during tool call parsing so it never loops
+        val badCalls = com.example.data.local.WorkspaceAgent.parseToolCalls("<<<SEARCH:$spamQuery>>>")
+        assertTrue(badCalls.isEmpty())
+
+        // Runaway detector catches character spam and repeated phrases, ignores normal separators
+        assertTrue(com.example.data.local.WorkspaceAgent.detectRunawayRepetition("让我搜索一下 " + spamQuery))
+        val repeatedPhrase = "让我搜索一下项目中所有存在相同问题的地方，现在继续搜索。"
+        assertTrue(com.example.data.local.WorkspaceAgent.detectRunawayRepetition(repeatedPhrase.repeat(5)))
+        assertFalse(com.example.data.local.WorkspaceAgent.detectRunawayRepetition("echo 'hello world';\n" + "=".repeat(60) + "\nreturn true;"))
+        assertFalse(com.example.data.local.WorkspaceAgent.detectRunawayRepetition("这段代码看起来没有语法错误，建议增加参数校验并开启预编译查询。"))
+    }
+
+    @Test
+    fun conversationsMaintainIndependentStreamingState() {
+        val streamA = com.example.ui.ActiveStreamState(
+            conversationId = "conv-a",
+            messageId = "msg-a",
+            text = "正在分析项目代码...",
+            reasoning = "思考中"
+        )
+        val viewingA = com.example.ui.MainUiState(
+            currentConversationId = "conv-a",
+            activeStreams = mapOf("conv-a" to streamA)
+        )
+        assertTrue(viewingA.isStreaming)
+        assertEquals("msg-a", viewingA.streamingMessageId)
+        assertEquals("正在分析项目代码...", viewingA.streamingText)
+        assertEquals("思考中", viewingA.streamingReasoning)
+
+        // Switching to a new/other conversation shows idle state so user can chat concurrently
+        val viewingB = viewingA.copy(currentConversationId = "conv-b")
+        assertFalse(viewingB.isStreaming)
+        assertEquals(null, viewingB.streamingMessageId)
+        assertEquals("", viewingB.streamingText)
+        assertEquals("", viewingB.streamingReasoning)
+
+        // Starting a new chat (null conversationId) is also completely unblocked
+        val viewingNew = viewingA.copy(currentConversationId = null)
+        assertFalse(viewingNew.isStreaming)
+    }
 }

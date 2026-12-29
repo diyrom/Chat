@@ -93,6 +93,13 @@ enum class ComposerMode(val label: String) {
     VIDEO("视频生成")
 }
 
+data class ActiveStreamState(
+    val conversationId: String,
+    val messageId: String,
+    val text: String = "",
+    val reasoning: String = ""
+)
+
 data class MainUiState(
     val currentScreen: AppScreen = AppScreen.CHAT,
     val composerMode: ComposerMode = ComposerMode.CHAT,
@@ -105,10 +112,7 @@ data class MainUiState(
     val videoTasks: List<VideoTaskEntity> = emptyList(),
     val pendingAttachments: List<ChatAttachment> = emptyList(),
     val isImportingAttachment: Boolean = false,
-    val isStreaming: Boolean = false,
-    val streamingMessageId: String? = null,
-    val streamingText: String = "",
-    val streamingReasoning: String = "",
+    val activeStreams: Map<String, ActiveStreamState> = emptyMap(),
     val preferences: AppPreferences = AppPreferences(),
     val storageSummary: StorageSummary = StorageSummary(),
     val pendingCleanupPlan: CleanupPlan? = null,
@@ -119,7 +123,16 @@ data class MainUiState(
     val healthProbeProgress: String = "",
     val pendingWeatherRequestId: String? = null,
     val toastMessage: String? = null
-)
+) {
+    val isStreaming: Boolean
+        get() = currentConversationId != null && activeStreams.containsKey(currentConversationId)
+    val streamingMessageId: String?
+        get() = currentConversationId?.let { activeStreams[it]?.messageId }
+    val streamingText: String
+        get() = currentConversationId?.let { activeStreams[it]?.text }.orEmpty()
+    val streamingReasoning: String
+        get() = currentConversationId?.let { activeStreams[it]?.reasoning }.orEmpty()
+}
 
 class OmniChatViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getInstance(application)
@@ -175,7 +188,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     val liveCallState: StateFlow<LiveCallUiState> = liveCallController.state
 
     private var messagesJob: Job? = null
-    private var streamingJob: Job? = null
+    private val activeStreamJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val pollingJobs = mutableMapOf<String, Job>()
     private var didAutoRecheckThisSession = false
     private var didAutoCheckAppUpdateThisSession = false
@@ -334,6 +347,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun deleteConversation(id: String) {
+        activeStreamJobs.remove(id)?.cancel()
+        removeActiveStream(id)
         viewModelScope.launch {
             val deletedMessages = repository.getMessagesOnce(id)
             val remainingMessages = repository.getMessagesExcludingConversation(id)
@@ -1068,9 +1083,57 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopStreaming() {
-        val job = streamingJob ?: return
-        job.cancel()
-        streamingJob = null
+        val convId = _uiState.value.currentConversationId ?: return
+        activeStreamJobs.remove(convId)?.cancel()
+        removeActiveStream(convId)
+    }
+
+    private fun updateActiveStream(
+        conversationId: String,
+        messageId: String,
+        text: String = "",
+        reasoning: String = ""
+    ) {
+        _uiState.update { st ->
+            st.copy(
+                activeStreams = st.activeStreams + (
+                    conversationId to ActiveStreamState(
+                        conversationId = conversationId,
+                        messageId = messageId,
+                        text = text,
+                        reasoning = reasoning
+                    )
+                )
+            )
+        }
+    }
+
+    private fun patchActiveStream(
+        conversationId: String,
+        text: String? = null,
+        reasoning: String? = null
+    ) {
+        _uiState.update { st ->
+            val current = st.activeStreams[conversationId] ?: return@update st
+            st.copy(
+                activeStreams = st.activeStreams + (
+                    conversationId to current.copy(
+                        text = text ?: current.text,
+                        reasoning = reasoning ?: current.reasoning
+                    )
+                )
+            )
+        }
+    }
+
+    private fun removeActiveStream(conversationId: String, expectedMessageId: String? = null) {
+        _uiState.update { st ->
+            val current = st.activeStreams[conversationId] ?: return@update st
+            if (expectedMessageId != null && current.messageId != expectedMessageId) {
+                return@update st
+            }
+            st.copy(activeStreams = st.activeStreams - conversationId)
+        }
     }
 
     private suspend fun ensureConversation(
@@ -1118,17 +1181,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         )
         repository.upsertMessage(placeholder)
 
-        _uiState.update {
-            it.copy(
-                isStreaming = true,
-                streamingMessageId = assistantMsgId,
-                streamingText = "",
-                streamingReasoning = ""
-            )
-        }
+        updateActiveStream(conversationId = conversationId, messageId = assistantMsgId)
 
-        streamingJob?.cancel()
-        streamingJob = viewModelScope.launch {
+        activeStreamJobs.remove(conversationId)?.cancel()
+        val job = viewModelScope.launch {
             val rawContentBuilder = StringBuilder()
             val explicitReasoningBuilder = StringBuilder()
             var lastDbFlush = 0L
@@ -1139,7 +1195,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             var activeLabel = formatModelLabel(primary, 0)
             val fallbackErrors = mutableListOf<String>()
             var cancelled = false
+            var repetitionAborted = false
             val toolTraceLines = mutableListOf<String>()
+            val executedToolCalls = mutableSetOf<String>()
 
             val lastArchive = history.asReversed()
                 .flatMap { ChatAttachment.listFromJson(it.attachmentsJson) }
@@ -1165,15 +1223,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     activeLabel = formatModelLabel(candidate, index)
                     rawContentBuilder.clear()
                     explicitReasoningBuilder.clear()
+                    toolTraceLines.clear()
+                    executedToolCalls.clear()
                     errorMsg = null
                     tokenHint = ""
+                    repetitionAborted = false
 
                     repository.updateMessage(
                         placeholder.copy(modelUsed = activeLabel)
                     )
-                    _uiState.update {
-                        it.copy(streamingText = "", streamingReasoning = "")
-                    }
+                    patchActiveStream(conversationId, text = "", reasoning = "")
 
                     val hasRemainingCandidate = candidates.drop(index + 1)
                         .any { it.provider.id !in skippedAuthProviders }
@@ -1195,6 +1254,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         errorMsg = null
                         firstTokenReceived = false
                         timedOutBeforeFirstToken = false
+                        repetitionAborted = false
 
                         val prefixNote = if (toolTraceLines.isNotEmpty()) {
                             toolTraceLines.joinToString("\n") + "\n\n"
@@ -1217,9 +1277,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                             val now = System.currentTimeMillis()
                                             if (now - lastUiFlush >= 80L) {
                                                 lastUiFlush = now
-                                                _uiState.update {
-                                                    it.copy(streamingReasoning = explicitReasoningBuilder.toString())
+                                                val rText = explicitReasoningBuilder.toString()
+                                                if (WorkspaceAgent.detectRunawayRepetition(rText)) {
+                                                    repetitionAborted = true
+                                                    throw CancellationException("runaway_repetition")
                                                 }
+                                                patchActiveStream(conversationId, reasoning = rText)
                                             }
                                         }
                                         is StreamEvent.Delta -> {
@@ -1228,7 +1291,12 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                             val now = System.currentTimeMillis()
                                             if (now - lastUiFlush >= 80L) {
                                                 lastUiFlush = now
-                                                val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
+                                                val rawNow = rawContentBuilder.toString()
+                                                if (WorkspaceAgent.detectRunawayRepetition(rawNow)) {
+                                                    repetitionAborted = true
+                                                    throw CancellationException("runaway_repetition")
+                                                }
+                                                val (parsedReasoning, parsedContent) = splitThinkTags(rawNow)
                                                 val combinedReasoning = buildString {
                                                     if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
                                                     if (parsedReasoning.isNotEmpty()) {
@@ -1236,12 +1304,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                                         append(parsedReasoning)
                                                     }
                                                 }
-                                                _uiState.update {
-                                                    it.copy(
-                                                        streamingText = prefixNote + parsedContent,
-                                                        streamingReasoning = combinedReasoning
-                                                    )
-                                                }
+                                                patchActiveStream(
+                                                    conversationId = conversationId,
+                                                    text = prefixNote + parsedContent,
+                                                    reasoning = combinedReasoning
+                                                )
                                                 if (now - lastDbFlush > 700L) {
                                                     lastDbFlush = now
                                                     repository.updateMessage(
@@ -1274,6 +1341,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                             watchdogJob.cancel()
                         }
 
+                        if (repetitionAborted) {
+                            errorMsg = "检测到模型陷入重复输出死循环，已自动中断（非网络问题）"
+                            break
+                        }
+
                         // Flush final round output cleanly
                         val (_, roundCleanContent) = splitThinkTags(rawContentBuilder.toString())
                         if (errorMsg != null || cancelled || activeProjectDir == null || round >= maxRounds) {
@@ -1281,9 +1353,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         }
                         val hasPatchesAlready = WorkspaceManager.parseFilePatches(roundCleanContent).isNotEmpty() ||
                             WorkspaceManager.parseSearchReplacePatches(roundCleanContent).isNotEmpty()
-                        val toolCalls = if (!hasPatchesAlready) {
+                        val rawToolCalls = if (!hasPatchesAlready) {
                             WorkspaceAgent.parseToolCalls(roundCleanContent)
                         } else emptyList()
+                        // Deduplicate across rounds so the model can never loop on the same tool call twice
+                        val toolCalls = rawToolCalls.filter { call ->
+                            executedToolCalls.add(call.toString())
+                        }
 
                         if (toolCalls.isEmpty()) {
                             break
@@ -1294,16 +1370,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         }
                         val summaryLine = "> 已自动执行本地工作区工具：${toolCalls.joinToString("、") { it.summaryLabel() }}"
                         toolTraceLines.add(summaryLine)
-                        _uiState.update {
-                            it.copy(
-                                streamingText = toolTraceLines.joinToString("\n") + "\n\n正在基于读取的代码继续分析修复…",
-                                streamingReasoning = explicitReasoningBuilder.toString()
-                            )
-                        }
+                        val progressText = toolTraceLines.joinToString("\n") + "\n\n正在基于读取的代码继续分析修复…"
+                        patchActiveStream(
+                            conversationId = conversationId,
+                            text = progressText,
+                            reasoning = explicitReasoningBuilder.toString()
+                        )
                         repository.updateMessage(
                             placeholder.copy(
                                 modelUsed = activeLabel,
-                                content = toolTraceLines.joinToString("\n") + "\n\n正在基于读取的代码继续分析修复…",
+                                content = progressText,
                                 reasoningContent = explicitReasoningBuilder.toString()
                             )
                         )
@@ -1343,13 +1419,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     val candidateKey = ModelHealthManager.makeKey(candidate.provider.id, candidate.model)
 
                     // Update persistent model health cooldown / 小黑屋 tracker & retry exclusions
-                    if (currentError == null && hasOutput) {
+                    if (currentError == null && hasOutput && !repetitionAborted) {
                         healthManager.recordSuccess(candidate.provider.id, candidate.model)
                         convFailedKeys.remove(candidateKey)
                         authFailedProviderIds.remove(candidate.provider.id)
                         lastSuccessfulByConversation[conversationId] = candidate.provider.id to candidate.model
-                    } else if (currentError != null && !hasOutput) {
-                        healthManager.recordFailure(candidate.provider.id, candidate.model, currentError)
+                    } else if (currentError != null && (!hasOutput || repetitionAborted)) {
+                        if (!repetitionAborted) {
+                            healthManager.recordFailure(candidate.provider.id, candidate.model, currentError)
+                        }
                         convFailedKeys.add(candidateKey)
                         if (lastSuccessfulByConversation[conversationId] == (candidate.provider.id to candidate.model)) {
                             lastSuccessfulByConversation.remove(conversationId)
@@ -1361,14 +1439,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     }
 
                     val canRetryNext = allowFallbackOnError &&
-                        !hasOutput &&
+                        (!hasOutput || repetitionAborted) &&
                         currentError != null &&
-                        AutoModelRouter.isFallbackableError(currentError) &&
+                        (repetitionAborted || AutoModelRouter.isFallbackableError(currentError)) &&
                         candidates.drop(index + 1).any { it.provider.id !in skippedAuthProviders }
 
                     if (canRetryNext) {
                         val rec = healthManager.getRecord(candidate.provider.id, candidate.model)
                         val hint = when {
+                            repetitionAborted -> "重复死循环·已换模型"
                             AutoModelRouter.isAuthError(currentError) -> "鉴权401·已跳过该接口"
                             AutoModelRouter.isBillingError(currentError) -> "额度不足402·已跳过该接口"
                             timedOutBeforeFirstToken -> "超时已跳过"
@@ -1392,11 +1471,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 cancelled = true
             } finally {
                 val (parsedReasoning, rawParsedContent) = splitThinkTags(rawContentBuilder.toString())
+                val cleanDisplayRaw = if (repetitionAborted) {
+                    WorkspaceAgent.stripToolCallMarkup(rawParsedContent).take(400).trimEnd()
+                } else {
+                    rawParsedContent
+                }
                 val parsedContent = buildString {
                     if (toolTraceLines.isNotEmpty()) {
                         append(toolTraceLines.joinToString("\n")).append("\n\n")
                     }
-                    append(rawParsedContent)
+                    append(cleanDisplayRaw)
                 }.trim()
                 val combinedReasoning = buildString {
                     if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
@@ -1429,20 +1513,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 if (errorMsg == null || parsedContent.isNotBlank()) {
                     repository.touchConversation(conversationId, activeCandidate.provider.id, activeCandidate.model)
                 }
-                _uiState.update {
-                    it.copy(
-                        isStreaming = false,
-                        streamingMessageId = null,
-                        streamingText = "",
-                        streamingReasoning = ""
-                    )
-                }
-                streamingJob = null
+                removeActiveStream(conversationId, expectedMessageId = assistantMsgId)
+                activeStreamJobs.remove(conversationId, coroutineContext[Job])
 
                 // Auto-detect AI full-file (<<<FILE:...>>>) and surgical (<<<PATCH:...>>>) edits and repack ZIP
                 val filePatches = WorkspaceManager.parseFilePatches(rawParsedContent)
                 val srPatches = WorkspaceManager.parseSearchReplacePatches(rawParsedContent)
-                if ((filePatches.isNotEmpty() || srPatches.isNotEmpty()) && errorMsg == null) {
+                if ((filePatches.isNotEmpty() || srPatches.isNotEmpty()) && errorMsg == null && !repetitionAborted) {
                     val projectName = lastArchive?.name?.substringBeforeLast('.') ?: "omnichat_code"
                     val repack = WorkspaceManager.applyPatchesAndRepack(
                         context = getApplication(),
@@ -1466,13 +1543,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
 
-                // Auto-read finished assistant message when enabled
+                // Auto-read finished assistant message when enabled (only if user is viewing this conversation)
                 val prefsAfter = _uiState.value.preferences
-                if (prefsAfter.ttsAutoRead && errorMsg == null && rawParsedContent.isNotBlank()) {
+                if (prefsAfter.ttsAutoRead && errorMsg == null && !repetitionAborted &&
+                    rawParsedContent.isNotBlank() && _uiState.value.currentConversationId == conversationId
+                ) {
                     speakMessage(assistantMsgId, WorkspaceAgent.stripToolCallMarkup(rawParsedContent))
                 }
             }
         }
+        activeStreamJobs[conversationId] = job
     }
 
     private fun submitVideoFromChat(
@@ -2040,7 +2120,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 timestamp = now + 1
             )
             repository.upsertMessage(placeholder)
-            _uiState.update { it.copy(isStreaming = true, streamingMessageId = assistantId) }
+            updateActiveStream(conversationId = convId, messageId = assistantId)
 
             val result = WeatherAssistant.queryWeather(getApplication(), intent)
             val latency = System.currentTimeMillis() - now
@@ -2068,7 +2148,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     showToast(result.message.take(40))
                 }
             }
-            _uiState.update { it.copy(isStreaming = false, streamingMessageId = null) }
+            removeActiveStream(convId, expectedMessageId = assistantId)
         }
     }
 
