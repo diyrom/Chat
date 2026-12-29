@@ -97,10 +97,140 @@ class SpeechUnitsAndWorkspaceTest {
         assertFalse(summary.contains("### LICENSE.txt"))
         assertFalse(summary.contains("### vendor.min.js"))
 
-        // Truncated file is called out explicitly and protocol explains App handles ZIP locally
+        // Truncated file is called out explicitly and protocol explains App handles ZIP & tools locally
         assertTrue(summary.contains("big.php"))
-        assertTrue(summary.contains("被截断"))
+        assertTrue(summary.contains("已截断"))
         assertTrue(summary.contains("<<<FILE:相对路径>>>"))
-        assertTrue(summary.contains("不要拒绝说无法解压/打包"))
+        assertTrue(summary.contains("<<<PATCH:相对路径>>>"))
+        assertTrue(summary.contains("<<<READ_FILE:相对路径:起始行-结束行>>>"))
+        assertTrue(summary.contains("不要编造其他工具名或声称自己没有权限/无法解压打包"))
+    }
+
+    @Test
+    fun workspaceAgentParsesXmlAndCompactToolCallsAndSlices4000LineFile() {
+        val xmlCalls = com.example.data.local.WorkspaceAgent.parseToolCalls(
+            """
+            让我先读取关键文件。
+            <tool_call>
+            <function=readCode>
+            <parameter=path>
+            core/bootstrap.php
+            </parameter>
+            </function>
+            </tool_call>
+            <tool_call>
+            <function=readFile>
+            <parameter=path>core/big.php</parameter>
+            <parameter=start_line>3800</parameter>
+            <parameter=end_line>4000</parameter>
+            </function>
+            </tool_call>
+            """.trimIndent()
+        )
+        assertEquals(2, xmlCalls.size)
+        assertEquals(
+            com.example.data.local.WorkspaceToolCall.ReadFile("core/bootstrap.php", 1, null),
+            xmlCalls[0]
+        )
+        assertEquals(
+            com.example.data.local.WorkspaceToolCall.ReadFile("core/big.php", 3800, 4000),
+            xmlCalls[1]
+        )
+
+        val compactCalls = com.example.data.local.WorkspaceAgent.parseToolCalls(
+            "<<<READ_FILE:api/index.php:10-50>>> <<<SEARCH:api_localize_images>>> <<<LIST_FILES>>>"
+        )
+        assertEquals(3, compactCalls.size)
+
+        val root = tempFolder.newFolder("agent_site")
+        val coreDir = File(root, "core").apply { mkdirs() }
+        val lines4000 = (1..4000).map { "// line $it: \$v$it = $it;" }
+        File(coreDir, "big.php").writeText(lines4000.joinToString("\n"))
+
+        val tailRes = com.example.data.local.WorkspaceAgent.executeToolCall(
+            root,
+            com.example.data.local.WorkspaceToolCall.ReadFile("core/big.php", 3995, 4000)
+        )
+        assertFalse(tailRes.isError)
+        assertTrue(tailRes.output.contains("3995| // line 3995"))
+        assertTrue(tailRes.output.contains("4000| // line 4000"))
+
+        val slipRes = com.example.data.local.WorkspaceAgent.executeToolCall(
+            root,
+            com.example.data.local.WorkspaceToolCall.ReadFile("../secret.txt")
+        )
+        assertTrue(slipRes.isError)
+    }
+
+    @Test
+    fun surgicalSearchReplacePatchUpdates4000LineFileAndRepacksIntactZip() {
+        val src = tempFolder.newFolder("src_proj")
+        val exports = tempFolder.newFolder("exports")
+        val coreDir = File(src, "core").apply { mkdirs() }
+        val lines = (1..4000).map { if (it == 2500) "\$safe = \$_GET['raw'];" else "// filler $it" }
+        File(coreDir, "big.php").writeText(lines.joinToString("\n"))
+        File(coreDir, "keep.php").writeText("<?php // untouched")
+
+        val aiReply = """
+            <<<PATCH:core/big.php>>>
+            <<<SEARCH>>>
+            ${'$'}safe = ${'$'}_GET['raw'];
+            <<<REPLACE>>>
+            ${'$'}safe = htmlspecialchars(${'$'}_GET['raw'] ?? '', ENT_QUOTES, 'UTF-8');
+            <<<END_PATCH>>>
+        """.trimIndent()
+        val srPatches = WorkspaceManager.parseSearchReplacePatches(aiReply)
+        assertEquals(1, srPatches.size)
+
+        val result = WorkspaceManager.applyPatchesAndRepackToDirs(
+            sourceProjectDir = src,
+            exportsRoot = exports,
+            projectId = "p1",
+            projectName = "mysite",
+            patches = emptyList(),
+            searchReplacePatches = srPatches
+        )
+        assertTrue(result.isSuccess)
+        val repacked = result.getOrThrow()
+        assertEquals(listOf("core/big.php"), repacked.changedFiles)
+        assertTrue(repacked.failedPatchPaths.isEmpty())
+
+        // Verify repacked ZIP preserves all 4,000 lines and untouched files
+        java.util.zip.ZipFile(repacked.zipPath).use { zf ->
+            val bigContent = zf.getInputStream(zf.getEntry("core/big.php")).bufferedReader().readText()
+            val outLines = bigContent.lines()
+            assertEquals(4000, outLines.size)
+            assertEquals("// filler 1", outLines[0])
+            assertTrue(outLines[2499].contains("htmlspecialchars"))
+            assertEquals("// filler 4000", outLines[3999])
+            assertEquals("<?php // untouched", zf.getInputStream(zf.getEntry("core/keep.php")).bufferedReader().readText())
+        }
+    }
+
+    @Test
+    fun markdownParserWrapsFilePatchesAndToolCallsWithoutBackticks() {
+        val md = """
+            先读取文件：
+            <tool_call>
+            <function=readCode>
+            <parameter=path>core/bootstrap.php</parameter>
+            </function>
+            </tool_call>
+            修复如下：
+            <<<FILE:core/fix.php>>>
+            <?php
+            echo "fixed";
+            <<<END_FILE>>>
+            <<<PATCH:core/big.php>>>
+            <<<SEARCH>>>
+            old();
+            <<<REPLACE>>>
+            new_fn();
+            <<<END_PATCH>>>
+        """.trimIndent()
+        val blocks = com.example.ui.components.parseMarkdownBlocks(md)
+        assertTrue(blocks.any { it is com.example.ui.components.MdBlock.ToolStatus && it.label.contains("core/bootstrap.php") })
+        assertTrue(blocks.any { it is com.example.ui.components.MdBlock.CodeBlock && it.language == "php" && it.title == "core/fix.php" })
+        assertTrue(blocks.any { it is com.example.ui.components.MdBlock.CodeBlock && it.title.contains("core/big.php") })
     }
 }

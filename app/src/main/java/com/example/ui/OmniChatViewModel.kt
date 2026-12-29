@@ -20,6 +20,7 @@ import com.example.data.local.ChatCleanupAgent
 import com.example.data.local.CleanupPlan
 import com.example.data.local.RepackResult
 import com.example.data.local.StorageSummary
+import com.example.data.local.WorkspaceAgent
 import com.example.data.local.WorkspaceItem
 import com.example.data.local.WorkspaceItemKind
 import com.example.data.local.WorkspaceManager
@@ -1131,12 +1132,23 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val rawContentBuilder = StringBuilder()
             val explicitReasoningBuilder = StringBuilder()
             var lastDbFlush = 0L
+            var lastUiFlush = 0L
             var tokenHint = ""
             var errorMsg: String? = null
             var activeCandidate = primary
             var activeLabel = formatModelLabel(primary, 0)
             val fallbackErrors = mutableListOf<String>()
             var cancelled = false
+            val toolTraceLines = mutableListOf<String>()
+
+            val lastArchive = history.asReversed()
+                .flatMap { ChatAttachment.listFromJson(it.attachmentsJson) }
+                .firstOrNull { it.type == AttachmentType.ARCHIVE }
+            val activeProjectDir = lastArchive?.workspaceDirPath
+                ?.takeIf(String::isNotBlank)
+                ?.let { File(it) }
+                ?.takeIf { it.exists() && it.isDirectory }
+            val agentHistory = history.toMutableList()
 
             val skippedAuthProviders = mutableSetOf<String>()
             val convFailedKeys = failedKeysByConversation.getOrPut(conversationId) { mutableSetOf() }
@@ -1175,74 +1187,152 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     var firstTokenReceived = false
                     var timedOutBeforeFirstToken = false
 
-                    coroutineScope {
-                        val collectJob = launch {
-                            AiApiClient.streamChat(
-                                provider = candidate.provider,
-                                model = candidate.model,
-                                history = history,
-                                systemPrompt = prefs.globalSystemPrompt,
-                                streamEnabled = prefs.streamingEnabled,
-                                fastFail = canFastFail
-                            ).collect { event ->
-                                when (event) {
-                                    is StreamEvent.Reasoning -> {
-                                        firstTokenReceived = true
-                                        explicitReasoningBuilder.append(event.text)
-                                        _uiState.update {
-                                            it.copy(streamingReasoning = explicitReasoningBuilder.toString())
-                                        }
-                                    }
-                                    is StreamEvent.Delta -> {
-                                        firstTokenReceived = true
-                                        rawContentBuilder.append(event.text)
-                                        val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
-                                        val combinedReasoning = buildString {
-                                            if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
-                                            if (parsedReasoning.isNotEmpty()) {
-                                                if (isNotEmpty()) append("\n")
-                                                append(parsedReasoning)
+                    val maxRounds = if (activeProjectDir != null) WorkspaceAgent.MAX_AGENT_ROUNDS else 1
+                    var round = 0
+                    while (round < maxRounds) {
+                        round++
+                        rawContentBuilder.clear()
+                        errorMsg = null
+                        firstTokenReceived = false
+                        timedOutBeforeFirstToken = false
+
+                        val prefixNote = if (toolTraceLines.isNotEmpty()) {
+                            toolTraceLines.joinToString("\n") + "\n\n"
+                        } else ""
+
+                        coroutineScope {
+                            val collectJob = launch {
+                                AiApiClient.streamChat(
+                                    provider = candidate.provider,
+                                    model = candidate.model,
+                                    history = agentHistory,
+                                    systemPrompt = prefs.globalSystemPrompt,
+                                    streamEnabled = prefs.streamingEnabled,
+                                    fastFail = canFastFail && round == 1
+                                ).collect { event ->
+                                    when (event) {
+                                        is StreamEvent.Reasoning -> {
+                                            firstTokenReceived = true
+                                            explicitReasoningBuilder.append(event.text)
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastUiFlush >= 80L) {
+                                                lastUiFlush = now
+                                                _uiState.update {
+                                                    it.copy(streamingReasoning = explicitReasoningBuilder.toString())
+                                                }
                                             }
                                         }
-                                        _uiState.update {
-                                            it.copy(
-                                                streamingText = parsedContent,
-                                                streamingReasoning = combinedReasoning
-                                            )
+                                        is StreamEvent.Delta -> {
+                                            firstTokenReceived = true
+                                            rawContentBuilder.append(event.text)
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastUiFlush >= 80L) {
+                                                lastUiFlush = now
+                                                val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
+                                                val combinedReasoning = buildString {
+                                                    if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
+                                                    if (parsedReasoning.isNotEmpty()) {
+                                                        if (isNotEmpty()) append("\n")
+                                                        append(parsedReasoning)
+                                                    }
+                                                }
+                                                _uiState.update {
+                                                    it.copy(
+                                                        streamingText = prefixNote + parsedContent,
+                                                        streamingReasoning = combinedReasoning
+                                                    )
+                                                }
+                                                if (now - lastDbFlush > 700L) {
+                                                    lastDbFlush = now
+                                                    repository.updateMessage(
+                                                        placeholder.copy(
+                                                            modelUsed = activeLabel,
+                                                            content = prefixNote + parsedContent,
+                                                            reasoningContent = combinedReasoning
+                                                        )
+                                                    )
+                                                }
+                                            }
                                         }
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastDbFlush > 450L) {
-                                            lastDbFlush = now
-                                            repository.updateMessage(
-                                                placeholder.copy(
-                                                    modelUsed = activeLabel,
-                                                    content = parsedContent,
-                                                    reasoningContent = combinedReasoning
-                                                )
-                                            )
+                                        is StreamEvent.Done -> {
+                                            tokenHint = event.tokenHint
                                         }
-                                    }
-                                    is StreamEvent.Done -> {
-                                        tokenHint = event.tokenHint
-                                    }
-                                    is StreamEvent.Error -> {
-                                        errorMsg = event.message
+                                        is StreamEvent.Error -> {
+                                            errorMsg = event.message
+                                        }
                                     }
                                 }
                             }
-                        }
-                        val watchdogJob = launch {
-                            delay(firstTokenTimeoutMs)
-                            if (!firstTokenReceived && collectJob.isActive) {
-                                timedOutBeforeFirstToken = true
-                                collectJob.cancel()
+                            val watchdogJob = launch {
+                                delay(firstTokenTimeoutMs)
+                                if (!firstTokenReceived && collectJob.isActive) {
+                                    timedOutBeforeFirstToken = true
+                                    collectJob.cancel()
+                                }
                             }
+                            collectJob.join()
+                            watchdogJob.cancel()
                         }
-                        collectJob.join()
-                        watchdogJob.cancel()
+
+                        // Flush final round output cleanly
+                        val (_, roundCleanContent) = splitThinkTags(rawContentBuilder.toString())
+                        if (errorMsg != null || cancelled || activeProjectDir == null || round >= maxRounds) {
+                            break
+                        }
+                        val hasPatchesAlready = WorkspaceManager.parseFilePatches(roundCleanContent).isNotEmpty() ||
+                            WorkspaceManager.parseSearchReplacePatches(roundCleanContent).isNotEmpty()
+                        val toolCalls = if (!hasPatchesAlready) {
+                            WorkspaceAgent.parseToolCalls(roundCleanContent)
+                        } else emptyList()
+
+                        if (toolCalls.isEmpty()) {
+                            break
+                        }
+
+                        val results = toolCalls.map { call ->
+                            WorkspaceAgent.executeToolCall(activeProjectDir, call)
+                        }
+                        val summaryLine = "> 已自动执行本地工作区工具：${toolCalls.joinToString("、") { it.summaryLabel() }}"
+                        toolTraceLines.add(summaryLine)
+                        _uiState.update {
+                            it.copy(
+                                streamingText = toolTraceLines.joinToString("\n") + "\n\n正在基于读取的代码继续分析修复…",
+                                streamingReasoning = explicitReasoningBuilder.toString()
+                            )
+                        }
+                        repository.updateMessage(
+                            placeholder.copy(
+                                modelUsed = activeLabel,
+                                content = toolTraceLines.joinToString("\n") + "\n\n正在基于读取的代码继续分析修复…",
+                                reasoningContent = explicitReasoningBuilder.toString()
+                            )
+                        )
+                        // Append assistant tool-request + local tool output turn for the next round
+                        agentHistory.add(
+                            MessageEntity(
+                                id = UUID.randomUUID().toString(),
+                                conversationId = conversationId,
+                                role = "assistant",
+                                content = roundCleanContent.ifBlank {
+                                    toolCalls.joinToString("\n") { it.summaryLabel() }
+                                },
+                                timestamp = System.currentTimeMillis()
+                            )
+                        )
+                        agentHistory.add(
+                            MessageEntity(
+                                id = UUID.randomUUID().toString(),
+                                conversationId = conversationId,
+                                role = "user",
+                                content = WorkspaceAgent.formatResultsForNextTurn(results),
+                                timestamp = System.currentTimeMillis()
+                            )
+                        )
                     }
 
-                    val hasOutput = rawContentBuilder.isNotEmpty() || explicitReasoningBuilder.isNotEmpty()
+                    val hasOutput = rawContentBuilder.isNotEmpty() ||
+                        explicitReasoningBuilder.isNotEmpty() ||
+                        toolTraceLines.isNotEmpty()
                     if (timedOutBeforeFirstToken && !hasOutput) {
                         errorMsg = "响应超时（超过 ${firstTokenTimeoutMs / 1000}s 未返回内容）"
                     } else if (errorMsg == null && !hasOutput && !cancelled) {
@@ -1301,7 +1391,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             } catch (_: CancellationException) {
                 cancelled = true
             } finally {
-                val (parsedReasoning, parsedContent) = splitThinkTags(rawContentBuilder.toString())
+                val (parsedReasoning, rawParsedContent) = splitThinkTags(rawContentBuilder.toString())
+                val parsedContent = buildString {
+                    if (toolTraceLines.isNotEmpty()) {
+                        append(toolTraceLines.joinToString("\n")).append("\n\n")
+                    }
+                    append(rawParsedContent)
+                }.trim()
                 val combinedReasoning = buildString {
                     if (explicitReasoningBuilder.isNotEmpty()) append(explicitReasoningBuilder)
                     if (parsedReasoning.isNotEmpty()) {
@@ -1343,33 +1439,37 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 }
                 streamingJob = null
 
-                // Auto-detect AI file patches (<<<FILE:...>>>) and repack into a fresh ZIP
-                val patches = WorkspaceManager.parseFilePatches(parsedContent)
-                if (patches.isNotEmpty() && errorMsg == null) {
-                    val lastArchive = history.asReversed()
-                        .flatMap { ChatAttachment.listFromJson(it.attachmentsJson) }
-                        .firstOrNull { it.type == AttachmentType.ARCHIVE }
+                // Auto-detect AI full-file (<<<FILE:...>>>) and surgical (<<<PATCH:...>>>) edits and repack ZIP
+                val filePatches = WorkspaceManager.parseFilePatches(rawParsedContent)
+                val srPatches = WorkspaceManager.parseSearchReplacePatches(rawParsedContent)
+                if ((filePatches.isNotEmpty() || srPatches.isNotEmpty()) && errorMsg == null) {
                     val projectName = lastArchive?.name?.substringBeforeLast('.') ?: "omnichat_code"
                     val repack = WorkspaceManager.applyPatchesAndRepack(
                         context = getApplication(),
                         projectDirPath = lastArchive?.workspaceDirPath?.takeIf(String::isNotBlank),
                         projectId = lastArchive?.language.orEmpty(),
                         projectName = projectName,
-                        patches = patches
+                        patches = filePatches,
+                        searchReplacePatches = srPatches
                     )
                     repack.onSuccess { res ->
                         _uiState.update { st ->
                             st.copy(messageZipExports = st.messageZipExports + (assistantMsgId to res))
                         }
                         refreshStorageSummary()
-                        showToast("已自动打包修复版 ZIP：${res.zipFileName}")
+                        val failedHint = if (res.failedPatchPaths.isNotEmpty()) {
+                            "（部分补丁未匹配：${res.failedPatchPaths.joinToString("、")}）"
+                        } else ""
+                        showToast("已自动打包修复版 ZIP：${res.zipFileName}$failedHint")
+                    }.onFailure { err ->
+                        showToast(err.message ?: "自动打包失败")
                     }
                 }
 
                 // Auto-read finished assistant message when enabled
                 val prefsAfter = _uiState.value.preferences
-                if (prefsAfter.ttsAutoRead && errorMsg == null && parsedContent.isNotBlank()) {
-                    speakMessage(assistantMsgId, parsedContent)
+                if (prefsAfter.ttsAutoRead && errorMsg == null && rawParsedContent.isNotBlank()) {
+                    speakMessage(assistantMsgId, WorkspaceAgent.stripToolCallMarkup(rawParsedContent))
                 }
             }
         }

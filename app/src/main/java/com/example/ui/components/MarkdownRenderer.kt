@@ -60,9 +60,43 @@ import kotlinx.coroutines.delay
 sealed class MdBlock {
     data class TextBlock(val text: String) : MdBlock()
     data class Heading(val level: Int, val text: String) : MdBlock()
-    data class CodeBlock(val language: String, val code: String) : MdBlock()
+    data class CodeBlock(val language: String, val code: String, val title: String = "") : MdBlock()
     data class Quote(val text: String) : MdBlock()
     data class BulletItem(val marker: String, val text: String) : MdBlock()
+    data class ToolStatus(val label: String) : MdBlock()
+}
+
+private fun guessLanguageFromPath(path: String): String {
+    return when (path.substringAfterLast('.', "").lowercase()) {
+        "php" -> "php"
+        "kt", "kts" -> "kotlin"
+        "java" -> "java"
+        "js", "mjs", "cjs" -> "javascript"
+        "ts" -> "typescript"
+        "tsx" -> "tsx"
+        "jsx" -> "jsx"
+        "py" -> "python"
+        "html", "htm" -> "html"
+        "css", "scss" -> "css"
+        "json" -> "json"
+        "xml" -> "xml"
+        "sql" -> "sql"
+        "sh", "bash" -> "bash"
+        "yaml", "yml" -> "yaml"
+        "md" -> "markdown"
+        "go" -> "go"
+        "rs" -> "rust"
+        else -> "code"
+    }
+}
+
+private fun stripOuterCodeFence(raw: String): Pair<String, String> {
+    val lines = raw.trimEnd().lines()
+    if (lines.size >= 2 && lines.first().trimStart().startsWith("```") && lines.last().trimStart().startsWith("```")) {
+        val lang = lines.first().trimStart().removePrefix("```").trim()
+        return lang to lines.subList(1, lines.lastIndex).joinToString("\n")
+    }
+    return "" to raw.trimEnd()
 }
 
 fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
@@ -80,6 +114,85 @@ fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
     while (i < lines.size) {
         val line = lines[i]
         val trimmed = line.trimStart()
+
+        // 1) <<<FILE:path>>> ... <<<END_FILE>>> (even without triple backticks!)
+        if (trimmed.startsWith("<<<FILE:") && trimmed.contains(">>>")) {
+            flushText()
+            val path = trimmed.substringAfter("<<<FILE:").substringBefore(">>>").trim()
+            val buf = StringBuilder()
+            i++
+            while (i < lines.size && !lines[i].contains("<<<END_FILE>>>")) {
+                if (buf.isNotEmpty()) buf.append("\n")
+                buf.append(lines[i])
+                i++
+            }
+            val (fenceLang, body) = stripOuterCodeFence(buf.toString())
+            val lang = fenceLang.ifBlank { guessLanguageFromPath(path) }
+            blocks.add(MdBlock.CodeBlock(language = lang, code = body, title = path))
+            i++
+            continue
+        }
+
+        // 2) <<<PATCH:path>>> ... <<<END_PATCH>>>
+        if (trimmed.startsWith("<<<PATCH:") && trimmed.contains(">>>")) {
+            flushText()
+            val path = trimmed.substringAfter("<<<PATCH:").substringBefore(">>>").trim()
+            val buf = StringBuilder()
+            i++
+            while (i < lines.size && !lines[i].contains("<<<END_PATCH>>>")) {
+                if (buf.isNotEmpty()) buf.append("\n")
+                buf.append(lines[i])
+                i++
+            }
+            blocks.add(
+                MdBlock.CodeBlock(
+                    language = guessLanguageFromPath(path),
+                    code = buf.toString().trimEnd(),
+                    title = "补丁 · $path"
+                )
+            )
+            i++
+            continue
+        }
+
+        // 3) Raw <tool_call>...</tool_call> -> compact status chip instead of ugly XML wall
+        if (trimmed.startsWith("<tool_call>", ignoreCase = true)) {
+            flushText()
+            val xmlBuf = StringBuilder(line)
+            i++
+            while (i < lines.size && !xmlBuf.toString().contains("</tool_call>", ignoreCase = true)) {
+                xmlBuf.append("\n").append(lines[i])
+                i++
+            }
+            if (i < lines.size && !line.contains("</tool_call>", ignoreCase = true)) {
+                // include closing line if not already added
+                if (!xmlBuf.toString().contains("</tool_call>", ignoreCase = true)) {
+                    xmlBuf.append("\n").append(lines[i])
+                }
+            }
+            val pathHint = Regex("<parameter=path>\\s*([^<\\r\\n]+)\\s*</parameter>", RegexOption.IGNORE_CASE)
+                .find(xmlBuf.toString())?.groupValues?.getOrNull(1)?.trim()
+            val label = if (!pathHint.isNullOrBlank()) "本地工具读取：$pathHint" else "已调用本地项目工具"
+            blocks.add(MdBlock.ToolStatus(label))
+            i++
+            continue
+        }
+
+        // 4) Compact workspace tool markers
+        if (trimmed.startsWith("<<<READ_FILE:") || trimmed.startsWith("<<<SEARCH:") || trimmed.startsWith("<<<LIST_FILES>>>")) {
+            flushText()
+            val label = when {
+                trimmed.startsWith("<<<READ_FILE:") ->
+                    "读取项目文件：${trimmed.substringAfter("<<<READ_FILE:").substringBefore(">>>").trim()}"
+                trimmed.startsWith("<<<SEARCH:") ->
+                    "搜索代码：${trimmed.substringAfter("<<<SEARCH:").substringBefore(">>>").trim()}"
+                else -> "查看项目目录清单"
+            }
+            blocks.add(MdBlock.ToolStatus(label))
+            i++
+            continue
+        }
+
         if (trimmed.startsWith("```")) {
             flushText()
             val lang = trimmed.removePrefix("```").trim()
@@ -200,8 +313,20 @@ fun MarkdownMessageBody(
                 }
                 is MdBlock.CodeBlock -> CodeBlockCard(
                     language = block.language.ifBlank { "code" },
-                    code = block.code
+                    code = block.code,
+                    title = block.title
                 )
+                is MdBlock.ToolStatus -> Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                ) {
+                    Text(
+                        text = block.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
             }
         }
     }
@@ -270,15 +395,23 @@ private fun parseInlineMarkdown(text: String): AnnotatedString {
     }
 }
 
+private const val MAX_HIGHLIGHT_CHARS = 14_000
+private const val MAX_HIGHLIGHT_LINES = 350
+private const val COLLAPSE_THRESHOLD_LINES = 120
+private const val COLLAPSE_PREVIEW_LINES = 80
+private const val MAX_RENDER_LINES_EXPANDED = 800
+
 @Composable
 fun CodeBlockCard(
     language: String,
     code: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    title: String = ""
 ) {
     val clipboard = LocalClipboardManager.current
     var copied by remember { mutableStateOf(false) }
     var softWrap by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -287,7 +420,28 @@ fun CodeBlockCard(
         }
     }
 
-    val highlighted = remember(code) { highlightCode(code) }
+    val allLines = remember(code) { code.lines() }
+    val lineCount = allLines.size
+    val isVeryLong = lineCount > COLLAPSE_THRESHOLD_LINES
+    val displayCode = remember(code, expanded) {
+        when {
+            !isVeryLong -> code
+            !expanded -> allLines.take(COLLAPSE_PREVIEW_LINES).joinToString("\n")
+            lineCount > MAX_RENDER_LINES_EXPANDED ->
+                allLines.take(MAX_RENDER_LINES_EXPANDED).joinToString("\n") +
+                    "\n\n// ...（共 $lineCount 行，为防止页面卡顿仅展示前 $MAX_RENDER_LINES_EXPANDED 行，点右上角复制可获取全部代码）"
+            else -> code
+        }
+    }
+    val shouldHighlight = displayCode.length <= MAX_HIGHLIGHT_CHARS &&
+        (if (!expanded && isVeryLong) COLLAPSE_PREVIEW_LINES else lineCount) <= MAX_HIGHLIGHT_LINES
+    val highlighted = remember(displayCode, shouldHighlight) {
+        if (shouldHighlight) highlightCode(displayCode) else AnnotatedString(displayCode)
+    }
+    val headerLabel = remember(language, title, lineCount) {
+        val base = if (title.isNotBlank()) "$title · ${language.lowercase()}" else language.lowercase()
+        if (lineCount > 20) "$base ($lineCount 行)" else base
+    }
 
     Column(
         modifier = modifier
@@ -304,11 +458,12 @@ fun CodeBlockCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = language.lowercase(),
+                text = headerLabel,
                 fontFamily = JetBrainsMono,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 color = SyntaxType,
+                maxLines = 1,
                 modifier = Modifier.weight(1f)
             )
             IconButton(
@@ -347,6 +502,37 @@ fun CodeBlockCard(
                 .then(scrollModifier)
                 .padding(14.dp)
         )
+        if (isVeryLong) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(CodeHeaderDark)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "收起代码" else "展开代码",
+                    tint = SyntaxType,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (expanded) {
+                        "收起代码"
+                    } else if (lineCount > MAX_RENDER_LINES_EXPANDED) {
+                        "展开预览（前 $MAX_RENDER_LINES_EXPANDED / 共 $lineCount 行）"
+                    } else {
+                        "展开全部 $lineCount 行"
+                    },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = SyntaxType
+                )
+            }
+        }
     }
 }
 

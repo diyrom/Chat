@@ -61,6 +61,12 @@ data class ParsedFilePatch(
     val content: String
 )
 
+data class ParsedSearchReplacePatch(
+    val relativePath: String,
+    val search: String,
+    val replace: String
+)
+
 data class RepackResult(
     val exportId: String,
     val zipFileName: String,
@@ -68,15 +74,17 @@ data class RepackResult(
     val sizeBytes: Long,
     val changedFiles: List<String>,
     val versionTag: String,
-    val projectId: String
+    val projectId: String,
+    val failedPatchPaths: List<String> = emptyList()
 )
 
 object WorkspaceManager {
     private const val MAX_ENTRY_COUNT = 800
     private const val MAX_SINGLE_FILE_BYTES = 8L * 1024 * 1024 // 8 MB
     private const val MAX_TOTAL_EXTRACT_BYTES = 60L * 1024 * 1024 // 60 MB
-    private const val MAX_AI_CONTEXT_CHARS = 180_000
-    private const val MAX_SINGLE_AI_FILE_CHARS = 40_000
+    private const val MAX_INLINE_PROJECT_CHARS = 56_000
+    private const val MAX_SEED_CONTEXT_CHARS = 24_000
+    private const val MAX_SINGLE_AI_FILE_CHARS = 12_000
     private const val MAX_SINGLE_AI_FILE_BYTES = 250_000L
 
     private val IGNORED_DIR_PARTS = setOf(
@@ -94,6 +102,12 @@ object WorkspaceManager {
 
     private val FILE_PATCH_REGEX = Regex(
         "<<<FILE:([^>\\r\\n]+)>>>\\s*(?:```[a-zA-Z0-9_+#.-]*\\r?\\n([\\s\\S]*?)```|([\\s\\S]*?))\\s*<<<END_FILE>>>"
+    )
+    private val SEARCH_REPLACE_PATCH_REGEX = Regex(
+        "<<<PATCH:([^>\\r\\n]+)>>>\\s*<<<SEARCH>>>\\r?\\n?([\\s\\S]*?)\\r?\\n?<<<REPLACE>>>\\r?\\n?([\\s\\S]*?)\\r?\\n?<<<END_PATCH>>>"
+    )
+    private val FENCE_WRAPPER_REGEX = Regex(
+        "^```[a-zA-Z0-9_+#.-]*\\r?\\n([\\s\\S]*?)\\r?\\n```$"
     )
 
     fun workspaceRoot(context: Context): File =
@@ -260,32 +274,51 @@ object WorkspaceManager {
         projectId: String
     ): String {
         val sortedPaths = relPaths.sorted()
+        val prioritizedPaths = sortedPaths.sortedWith(compareBy<String> { contextPriority(it) }.thenBy { it })
+
+        // Pre-scan sizes & line counts so we know whether to inline everything or use lightweight Agent index
+        val readableStats = prioritizedPaths.mapNotNull { rel ->
+            val ext = rel.substringAfterLast('.', "").lowercase()
+            if (ext !in READABLE_EXTENSIONS || isNoisyContextFile(rel)) return@mapNotNull null
+            val f = File(rootDir, rel)
+            if (!f.exists() || !f.isFile || f.length() > MAX_SINGLE_AI_FILE_BYTES) return@mapNotNull null
+            val lines = runCatching { f.useLines { it.count() } }.getOrDefault(0)
+            Triple(rel, f, lines)
+        }
+        val totalReadableBytes = readableStats.sumOf { it.second.length() }
+        val useAgentIndexMode = totalReadableBytes > MAX_INLINE_PROJECT_CHARS
+        val budget = if (useAgentIndexMode) MAX_SEED_CONTEXT_CHARS else MAX_INLINE_PROJECT_CHARS
+
         val sb = StringBuilder()
         sb.append("【已由 App 自动解压 ZIP 项目：").append(projectName)
             .append(" · 工作区ID: ").append(projectId)
             .append(" · 共 ").append(sortedPaths.size).append(" 个文件】\n")
-        sb.append("目录清单：\n")
-        sortedPaths.take(150).forEach { sb.append("- ").append(it).append("\n") }
-        if (sortedPaths.size > 150) {
-            sb.append("- ...（其余 ").append(sortedPaths.size - 150).append(" 个文件已省略）\n")
+        sb.append("目录清单（含大小与行数）：\n")
+        val statsByPath = readableStats.associateBy { it.first }
+        sortedPaths.take(180).forEach { rel ->
+            val st = statsByPath[rel]
+            val f = File(rootDir, rel)
+            val sizeStr = WorkspaceAgent.formatBytesCompact(f.length())
+            val lineStr = if (st != null) ", ${st.third}行" else ""
+            sb.append("- ").append(rel).append(" (").append(sizeStr).append(lineStr).append(")\n")
+        }
+        if (sortedPaths.size > 180) {
+            sb.append("- ...（其余 ").append(sortedPaths.size - 180).append(" 个文件已省略）\n")
         }
         sb.append("\n")
 
-        val prioritizedPaths = sortedPaths.sortedWith(compareBy<String> { contextPriority(it) }.thenBy { it })
         var usedChars = sb.length
         var includedFiles = 0
         val truncatedFiles = mutableListOf<String>()
         val omittedCodeFiles = mutableListOf<String>()
 
-        for (rel in prioritizedPaths) {
+        for ((rel, f, _) in readableStats) {
             val ext = rel.substringAfterLast('.', "").lowercase()
-            if (ext !in READABLE_EXTENSIONS || isNoisyContextFile(rel)) continue
-            val f = File(rootDir, rel)
-            if (!f.exists() || f.length() > MAX_SINGLE_AI_FILE_BYTES) {
+            if (useAgentIndexMode && f.length() > MAX_SINGLE_AI_FILE_CHARS) {
                 omittedCodeFiles.add(rel)
                 continue
             }
-            if (usedChars >= MAX_AI_CONTEXT_CHARS) {
+            if (usedChars >= budget) {
                 omittedCodeFiles.add(rel)
                 continue
             }
@@ -294,7 +327,7 @@ object WorkspaceManager {
             val trimmed = if (wasTruncated) {
                 content.take(MAX_SINGLE_AI_FILE_CHARS) + "\n// ... [文件较长已截断]"
             } else content
-            if (usedChars + trimmed.length + rel.length + 30 > MAX_AI_CONTEXT_CHARS) {
+            if (usedChars + trimmed.length + rel.length + 30 > budget) {
                 omittedCodeFiles.add(rel)
                 continue
             }
@@ -308,31 +341,36 @@ object WorkspaceManager {
         }
 
         if (truncatedFiles.isNotEmpty()) {
-            sb.append("【以下文件因较长被截断，未经用户补全请勿整文件覆盖】：")
+            sb.append("【以下文件较长已截断，请用本地读取工具按行号读完再修改】：")
                 .append(truncatedFiles.take(30).joinToString("、"))
                 .append("\n")
         }
         if (omittedCodeFiles.isNotEmpty()) {
-            sb.append("【以下可读文件因超出上下文预算未附带全文】：")
-                .append(omittedCodeFiles.take(40).joinToString("、"))
-                .append(if (omittedCodeFiles.size > 40) " 等 ${omittedCodeFiles.size} 个文件" else "")
+            sb.append("【以下可读文件暂未内联全文（避免请求过大断流），可随时用工具按需读取】：")
+                .append(omittedCodeFiles.take(60).joinToString("、"))
+                .append(if (omittedCodeFiles.size > 60) " 等 ${omittedCodeFiles.size} 个文件" else "")
                 .append("\n")
         }
 
-        sb.append("\n【重要说明 — App 本地自动回写打包协议】：\n")
-        sb.append("压缩包已由 OmniChat App 在手机本地完整解压并保存原文件；你不需要拥有文件系统、终端或 ZIP 打包权限。\n")
-        sb.append("当用户要求“修复并重新打包”时，请不要拒绝说无法解压/打包；只需按下方格式输出你已看到完整内容、需要修改或新增的文件：\n")
+        sb.append("\n【重要说明 — OmniChat 本地工作区工具与回写打包协议】：\n")
+        sb.append("压缩包已由 App 在手机本地完整解压并保存原文件；你可直接调用下方本地工具读取大文件（支持上千/4000行按行分段读取）并输出补丁由 App 自动重打包：\n")
+        sb.append("1) 按行读取文件：<<<READ_FILE:相对路径:起始行-结束行>>> （例如 <<<READ_FILE:core/bootstrap.php:1-400>>>）\n")
+        sb.append("2) 全项目搜索关键词：<<<SEARCH:关键词>>>\n")
+        sb.append("3) 查看完整目录：<<<LIST_FILES>>>\n")
+        sb.append("   注意：不要编造其他工具名或声称自己没有权限/无法解压打包。App 会自动执行以上标记并把真实文件内容返回给你。\n")
+        sb.append("4) 精准局部补丁（推荐用于几百~4000行大文件，避免超时与截断）：\n")
+        sb.append("<<<PATCH:相对路径>>>\n<<<SEARCH>>>\n原有代码片段（须与文件原文完全一致）\n<<<REPLACE>>>\n修改后代码片段\n<<<END_PATCH>>>\n")
+        sb.append("5) 整文件替换/新增（适合小文件或新文件）：\n")
         sb.append("<<<FILE:相对路径>>>\n```语言\n完整文件内容\n```\n<<<END_FILE>>>\n")
-        sb.append("App 收到上述标记后，会自动把这些文件覆盖到原项目的副本上，保留其余未改动文件，并重新打包出可下载的新 ZIP。\n")
-        sb.append("注意：对于上面标明被截断或未附带全文的文件，请不要凭空伪造整文件，可明确列出文件名请用户补充或提供修改建议；其他完整可见的文件可直接按协议输出。\n")
-        if (includedFiles == 0) {
+        sb.append("App 收到 <<<PATCH:...>>> 或 <<<FILE:...>>> 后，会自动应用到原项目副本并保留其余未改动文件，重新打包出可下载的新 ZIP。\n")
+        if (includedFiles == 0 && readableStats.isEmpty()) {
             sb.append("（注：未发现可读文本源代码文件，仅附加了目录清单）\n")
         }
         return sb.toString()
     }
 
     /**
-     * Parses AI file patches formatted with <<<FILE:path>>> ... <<<END_FILE>>>.
+     * Parses AI full-file patches formatted with <<<FILE:path>>> ... <<<END_FILE>>>.
      */
     fun parseFilePatches(aiResponse: String): List<ParsedFilePatch> {
         return FILE_PATCH_REGEX.findAll(aiResponse).mapNotNull { match ->
@@ -344,22 +382,60 @@ object WorkspaceManager {
     }
 
     /**
-     * Applies parsed file patches to a copy of the latest project directory (never corrupts original),
-     * then repacks into a fresh timestamped/versioned .zip file under workspace/exports/.
+     * Parses surgical search/replace patches formatted with:
+     * <<<PATCH:path>>> <<<SEARCH>>> old <<<REPLACE>>> new <<<END_PATCH>>>
+     */
+    fun parseSearchReplacePatches(aiResponse: String): List<ParsedSearchReplacePatch> {
+        return SEARCH_REPLACE_PATCH_REGEX.findAll(aiResponse).mapNotNull { match ->
+            val rawPath = match.groupValues[1].trim().replace('\\', '/').trimStart('/')
+            if (rawPath.isBlank() || rawPath.contains("..")) return@mapNotNull null
+            val search = unwrapOptionalFence(match.groupValues[2])
+            val replace = unwrapOptionalFence(match.groupValues[3])
+            if (search.isEmpty()) return@mapNotNull null
+            ParsedSearchReplacePatch(relativePath = rawPath, search = search, replace = replace)
+        }.toList()
+    }
+
+    private fun unwrapOptionalFence(raw: String): String {
+        val trimmed = raw.trimEnd('\r', '\n')
+        val m = FENCE_WRAPPER_REGEX.find(trimmed.trim())
+        return if (m != null) m.groupValues[1] else trimmed
+    }
+
+    private fun applySearchReplace(content: String, search: String, replace: String): String? {
+        val usesCrlf = content.contains("\r\n")
+        val normContent = content.replace("\r\n", "\n")
+        val normSearch = search.replace("\r\n", "\n")
+        val normReplace = replace.replace("\r\n", "\n")
+
+        val updated = when {
+            normContent.contains(normSearch) -> normContent.replaceFirst(normSearch, normReplace)
+            normSearch.trim().isNotEmpty() && normContent.contains(normSearch.trim()) ->
+                normContent.replaceFirst(normSearch.trim(), normReplace.trim())
+            else -> return null
+        }
+        return if (usesCrlf) updated.replace("\n", "\r\n") else updated
+    }
+
+    /**
+     * Applies full-file and/or surgical search-replace patches to a copy of the latest project directory
+     * (never corrupts original), then repacks into a fresh versioned .zip file under workspace/exports/.
      */
     suspend fun applyPatchesAndRepack(
         context: Context,
         projectDirPath: String?,
         projectId: String,
         projectName: String,
-        patches: List<ParsedFilePatch>
+        patches: List<ParsedFilePatch> = emptyList(),
+        searchReplacePatches: List<ParsedSearchReplacePatch> = emptyList()
     ): Result<RepackResult> = withContext(Dispatchers.IO) {
         applyPatchesAndRepackToDirs(
             sourceProjectDir = projectDirPath?.let { File(it) }?.takeIf { it.exists() },
             exportsRoot = exportsDir(context),
             projectId = projectId.ifBlank { UUID.randomUUID().toString().take(8) },
             projectName = projectName.ifBlank { "omnichat_fixed" },
-            patches = patches
+            patches = patches,
+            searchReplacePatches = searchReplacePatches
         )
     }
 
@@ -368,9 +444,10 @@ object WorkspaceManager {
         exportsRoot: File,
         projectId: String,
         projectName: String,
-        patches: List<ParsedFilePatch>
+        patches: List<ParsedFilePatch>,
+        searchReplacePatches: List<ParsedSearchReplacePatch> = emptyList()
     ): Result<RepackResult> = runCatching {
-        if (patches.isEmpty()) error("没有检测到可打包的文件修改")
+        if (patches.isEmpty() && searchReplacePatches.isEmpty()) error("没有检测到可打包的文件修改")
         exportsRoot.mkdirs()
 
         val exportId = UUID.randomUUID().toString().take(8)
@@ -390,7 +467,10 @@ object WorkspaceManager {
                 File(stagingDir, ".omnichat_meta.json").delete()
             }
 
-            val changedFiles = mutableListOf<String>()
+            val changedFiles = linkedSetOf<String>()
+            val failedPatches = mutableListOf<String>()
+
+            // 1) Full-file writes / new files
             patches.forEach { patch ->
                 val outFile = File(stagingDir, patch.relativePath)
                 if (!outFile.canonicalPath.startsWith(canonicalStaging)) {
@@ -399,6 +479,30 @@ object WorkspaceManager {
                 outFile.parentFile?.mkdirs()
                 outFile.writeText(patch.content + "\n", Charsets.UTF_8)
                 changedFiles.add(patch.relativePath)
+            }
+
+            // 2) Surgical search/replace patches (ideal for 4,000-line files)
+            searchReplacePatches.forEach { sr ->
+                val outFile = File(stagingDir, sr.relativePath)
+                if (!outFile.canonicalPath.startsWith(canonicalStaging)) {
+                    error("拒绝写入非法路径：${sr.relativePath}")
+                }
+                if (!outFile.exists() || !outFile.isFile) {
+                    failedPatches.add(sr.relativePath)
+                    return@forEach
+                }
+                val original = outFile.readText(Charsets.UTF_8)
+                val updated = applySearchReplace(original, sr.search, sr.replace)
+                if (updated == null) {
+                    failedPatches.add(sr.relativePath)
+                } else {
+                    outFile.writeText(updated, Charsets.UTF_8)
+                    changedFiles.add(sr.relativePath)
+                }
+            }
+
+            if (changedFiles.isEmpty()) {
+                error("精准补丁未能匹配原文片段（${failedPatches.joinToString("、")}），请让 AI 先读取该文件再输出补丁")
             }
 
             val zipName = "${cleanProjectName}_${versionTag}_${exportId.take(4)}.zip"
@@ -421,7 +525,7 @@ object WorkspaceManager {
                     put("projectId", projectId)
                     put("zipFileName", zipName)
                     put("versionTag", versionTag)
-                    put("changedFiles", JSONArray(changedFiles))
+                    put("changedFiles", JSONArray(changedFiles.toList()))
                     put("sizeBytes", zipFile.length())
                     put("createdAt", System.currentTimeMillis())
                 }.toString(),
@@ -433,9 +537,10 @@ object WorkspaceManager {
                 zipFileName = zipName,
                 zipPath = zipFile.absolutePath,
                 sizeBytes = zipFile.length(),
-                changedFiles = changedFiles,
+                changedFiles = changedFiles.toList(),
                 versionTag = versionTag,
-                projectId = projectId
+                projectId = projectId,
+                failedPatchPaths = failedPatches
             )
         } finally {
             stagingDir.deleteRecursively()

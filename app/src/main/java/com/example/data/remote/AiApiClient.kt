@@ -49,6 +49,7 @@ object AiApiClient {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -105,27 +106,73 @@ object AiApiClient {
             return@flow
         }
         val client = if (fastFail) fastFailClient else httpClient
-        try {
-            when (provider.protocol) {
-                ApiProtocol.OPENAI_COMPATIBLE ->
-                    streamOpenAi(client, provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
-                ApiProtocol.GEMINI_NATIVE ->
-                    streamGemini(client, provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
-                ApiProtocol.ANTHROPIC_NATIVE ->
-                    streamAnthropic(client, provider, activeModel, history, systemPrompt, streamEnabled) { emit(it) }
+        var emittedAnything = false
+        val trackingEmit: suspend (StreamEvent) -> Unit = { event ->
+            if (event is StreamEvent.Delta || event is StreamEvent.Reasoning) {
+                emittedAnything = true
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: UnknownHostException) {
-            emit(StreamEvent.Error("无法解析域名，请检查 API 地址与网络连接"))
-        } catch (e: SocketTimeoutException) {
-            emit(StreamEvent.Error("请求超时，请检查网络或切换更快的模型"))
-        } catch (e: SSLException) {
-            emit(StreamEvent.Error("SSL 证书校验失败，请检查接口地址"))
-        } catch (e: Exception) {
-            emit(StreamEvent.Error(e.message ?: "请求异常，请稍后重试"))
+            emit(event)
+        }
+        val maxAttempts = if (fastFail) 1 else 2
+        for (attempt in 1..maxAttempts) {
+            try {
+                when (provider.protocol) {
+                    ApiProtocol.OPENAI_COMPATIBLE ->
+                        streamOpenAi(client, provider, activeModel, history, systemPrompt, streamEnabled, trackingEmit)
+                    ApiProtocol.GEMINI_NATIVE ->
+                        streamGemini(client, provider, activeModel, history, systemPrompt, streamEnabled, trackingEmit)
+                    ApiProtocol.ANTHROPIC_NATIVE ->
+                        streamAnthropic(client, provider, activeModel, history, systemPrompt, streamEnabled, trackingEmit)
+                }
+                return@flow
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: UnknownHostException) {
+                emit(StreamEvent.Error("无法解析域名，请检查 API 地址与网络连接"))
+                return@flow
+            } catch (e: SocketTimeoutException) {
+                emit(StreamEvent.Error("请求超时，请检查网络或切换更快的模型"))
+                return@flow
+            } catch (e: SSLException) {
+                emit(StreamEvent.Error("SSL 证书校验失败，请检查接口地址"))
+                return@flow
+            } catch (e: IOException) {
+                val transientAbort = isTransientConnectionAbort(e)
+                if (transientAbort && !emittedAnything && attempt < maxAttempts) {
+                    kotlinx.coroutines.delay(900L)
+                    continue
+                }
+                emit(StreamEvent.Error(formatNetworkException(e)))
+                return@flow
+            } catch (e: Exception) {
+                emit(StreamEvent.Error(formatNetworkException(e)))
+                return@flow
+            }
         }
     }.flowOn(Dispatchers.IO)
+
+    private fun isTransientConnectionAbort(e: Throwable): Boolean {
+        val msg = e.message.orEmpty().lowercase()
+        return msg.contains("connection abort") ||
+            msg.contains("connection reset") ||
+            msg.contains("broken pipe") ||
+            msg.contains("unexpected end of stream") ||
+            msg.contains("stream was reset")
+    }
+
+    internal fun formatNetworkException(e: Throwable): String {
+        val raw = e.message.orEmpty()
+        val lower = raw.lowercase()
+        return when {
+            lower.contains("connection abort") || lower.contains("connection reset") ||
+                lower.contains("broken pipe") || lower.contains("unexpected end of stream") ||
+                lower.contains("stream was reset") ->
+                "网络连接中断（常见于 VPN/移动网络波动或长响应断开），可点击重试继续"
+            lower.contains("timeout") -> "请求超时，请检查网络或切换更快的模型"
+            raw.isNotBlank() -> raw
+            else -> "请求异常，请稍后重试"
+        }
+    }
 
     private suspend fun streamOpenAi(
         client: OkHttpClient,
