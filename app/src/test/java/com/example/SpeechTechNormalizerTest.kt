@@ -49,4 +49,21 @@ class SpeechTechNormalizerTest {
         assertEquals("rain and apple look good", SpeechTechNormalizer.normalize("rain and apple look good"))
         assertEquals("GitHub和Gemini很OK", SttAudioUtils.cleanTranscript("github和gemini很ok"))
     }
+
+    @Test
+    fun recoversStandaloneEnglishWordsAndNearMisses() {
+        assertEquals("Gemini", SpeechTechNormalizer.normalize("杰米。"))
+        assertEquals("GitHub", SpeechTechNormalizer.normalize("给特"))
+        assertEquals("ICE", SpeechTechNormalizer.normalize("爱丝"))
+        assertEquals("ICE", SpeechTechNormalizer.normalize("艾斯！"))
+        assertEquals("eSIM", SpeechTechNormalizer.normalize("伊西姆"))
+        assertEquals("iOS", SpeechTechNormalizer.normalize("爱欧艾斯"))
+        assertEquals("Gemini", SpeechTechNormalizer.normalize("geminy"))
+        assertEquals("GitHub", SpeechTechNormalizer.normalize("get hub"))
+        assertEquals("ChatGPT", SpeechTechNormalizer.normalize("chat gbt"))
+        assertEquals("DeepSeek", SpeechTechNormalizer.normalize("deep sick"))
+        assertEquals("ICE", SpeechTechNormalizer.normalize("i c e"))
+        // Real English words that look similar must stay untouched
+        assertEquals("germany", SpeechTechNormalizer.normalize("germany"))
+    }
 }

@@ -96,10 +96,6 @@ enum class AppScreen {
     WORKSPACE,
     BROWSER,
     SETTINGS
-    private companion object {
-        const val KEY_BROWSER_PROXY_PASS = "hk_browser_proxy_password"
-        const val KEY_BROWSER_GATEWAY_TOKEN = "hk_browser_gateway_token"
-    }
 }
 
 enum class ComposerMode(val label: String) {

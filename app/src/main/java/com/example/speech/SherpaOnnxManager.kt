@@ -51,6 +51,8 @@ class SherpaOnnxManager(context: Context) {
     private val recognizerLock = Any()
     @Volatile
     private var recognizer: OfflineRecognizer? = null
+    @Volatile
+    private var loadedLanguageMode: VoiceLanguageMode? = null
     private var downloadJob: Job? = null
 
     init {
@@ -340,12 +342,22 @@ class SherpaOnnxManager(context: Context) {
         synchronized(recognizerLock) {
             runCatching { recognizer?.release() }
             recognizer = null
+            loadedLanguageMode = null
         }
     }
 
     private fun getOrInitRecognizer(languageMode: VoiceLanguageMode): OfflineRecognizer {
         synchronized(recognizerLock) {
-            recognizer?.let { return it }
+            val existing = recognizer
+            if (existing != null && loadedLanguageMode == languageMode) {
+                return existing
+            }
+            // Recreate recognizer when user switches language mode (e.g. AUTO <-> EN_US / ZH_CN)
+            if (existing != null) {
+                runCatching { existing.release() }
+                recognizer = null
+                loadedLanguageMode = null
+            }
 
             val modelPath = File(modelRootDir, "model.int8.onnx").absolutePath
             val tokensPath = File(modelRootDir, "tokens.txt").absolutePath
@@ -379,6 +391,7 @@ class SherpaOnnxManager(context: Context) {
             )
             val created = OfflineRecognizer(assetManager = null, config = config)
             recognizer = created
+            loadedLanguageMode = languageMode
             return created
         }
     }
