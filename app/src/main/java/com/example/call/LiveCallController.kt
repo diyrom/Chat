@@ -540,7 +540,7 @@ class LiveCallController(
                                 _state.update {
                                     it.copy(
                                         isSpeechDetected = true,
-                                        statusDetail = "听到你的声音了，请说完停顿或点「说完发送」…"
+                                        statusDetail = "听到你的声音了，停顿约 3.8 秒自动发送…"
                                     )
                                 }
                             } else if (forceFlushRequested.getAndSet(false)) {
@@ -555,7 +555,7 @@ class LiveCallController(
                             val silenceMs = now - lastVoiceAt
                             val durMs = now - speechStartAt
                             val manualFlush = forceFlushRequested.getAndSet(false)
-                            if (manualFlush || (silenceMs >= 1650L && durMs >= 450L) || durMs >= 28_000L) {
+                            if (manualFlush || (silenceMs >= 3800L && durMs >= 450L) || durMs >= 35_000L) {
                                 val totalVoicedMs = voicedChunks * 100L
                                 val hasEnoughSpeech = if (manualFlush) {
                                     speechChunks.size >= 3

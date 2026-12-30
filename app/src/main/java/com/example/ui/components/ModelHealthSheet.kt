@@ -228,7 +228,7 @@ fun ModelHealthSheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     HealthStatPill("冷却/今停", cooldownCount, StatusAmber, Modifier.weight(1f))
-                    HealthStatPill("7天禁用", quarantinedCount, MaterialTheme.colorScheme.error, Modifier.weight(1f))
+                    HealthStatPill("长周期禁闭", quarantinedCount, MaterialTheme.colorScheme.error, Modifier.weight(1f))
                     HealthStatPill("手动禁用", disabledCount, MaterialTheme.colorScheme.outline, Modifier.weight(1f))
                     HealthStatPill("待复测", dueCount, MaterialTheme.colorScheme.primary, Modifier.weight(1f))
                 }
@@ -380,8 +380,7 @@ fun ModelHealthSheet(
                                                     text = when (status) {
                                                         ModelHealthStatus.DUE_RECHECK -> "待复测"
                                                         ModelHealthStatus.DISABLED -> "手动禁用"
-                                                        ModelHealthStatus.DAILY_PAUSED -> "今日停用·明日复测"
-                                                        else -> "${status.label} · $remaining"
+                                                        else -> "${record.stageLabel(now)} · $remaining"
                                                     },
                                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                                     color = badgeColor,
@@ -397,10 +396,14 @@ fun ModelHealthSheet(
                                                     } else {
                                                         "${providerNames[record.providerId] ?: "未知接口"} · 手动禁用（历史失败 ${record.failureCount} 次）"
                                                     }
-                                                ModelHealthStatus.QUARANTINED ->
-                                                    "${providerNames[record.providerId] ?: "未知接口"} · 7天禁用中（剩余 $remaining，到期第8天复测）"
+                                                ModelHealthStatus.QUARANTINED -> {
+                                                    val cycleTip = if (record.quarantineStage == 5) "第16天重新循环" else "到期仍失败将禁闭15天"
+                                                    "${providerNames[record.providerId] ?: "未知接口"} · ${record.stageLabel(now)}中（剩余 $remaining，$cycleTip）"
+                                                }
+                                                ModelHealthStatus.DAILY_PAUSED ->
+                                                    "${providerNames[record.providerId] ?: "未知接口"} · 禁闭1天中（剩余 $remaining，次日重试）"
                                                 else ->
-                                                    "${providerNames[record.providerId] ?: "未知接口"} · 连续失败 ${record.failedDays.coerceAtLeast(1)}/${ModelHealthManager.SEVEN_DAY_QUARANTINE_DAYS} 天 · 今日 $dailySlots/${ModelHealthManager.MAX_DAILY_SPACED_FAILURES}"
+                                                    "${providerNames[record.providerId] ?: "未知接口"} · ${record.stageLabel(now)}（累计 ${record.failureCount} 次）"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant

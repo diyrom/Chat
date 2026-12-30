@@ -752,7 +752,7 @@ fun ModelSwitcherSheet(
                                             val pillText = when (healthStatus) {
                                                 ModelHealthStatus.DISABLED -> "手动禁用"
                                                 ModelHealthStatus.DUE_RECHECK -> "待复测"
-                                                ModelHealthStatus.DAILY_PAUSED -> "今日停用·明日复测"
+                                                ModelHealthStatus.DAILY_PAUSED -> "禁闭1天"
                                                 else -> "${healthStatus.label}${ModelHealthManager.formatDurationCompact(healthRec.remainingMs(nowMs))}"
                                             }
                                             Surface(

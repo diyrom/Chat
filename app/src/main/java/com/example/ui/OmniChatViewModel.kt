@@ -540,11 +540,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         val now = System.currentTimeMillis()
         val targets = healthManager.records.value.values.filter {
             !it.permanentlyDisabled &&
-                !(it.inSevenDayCycle && it.cooldownUntil > now) &&
                 it.status(now) == ModelHealthStatus.DUE_RECHECK
         }
         if (targets.isEmpty()) {
-            showToast("当前没有到期需要复检的模型（手动禁用与 7 天禁用中的模型不会自动复检）")
+            showToast("当前没有到期需要复检的模型（手动禁用与禁闭中的模型不会自动复检）")
             return
         }
         runHealthProbeBatch(targets.take(12), isAuto = false)
@@ -1529,15 +1528,15 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                             repetitionAborted -> "重复死循环·已换模型"
                             AutoModelRouter.isAuthError(currentError) -> "鉴权401·已跳过该接口"
                             AutoModelRouter.isBillingError(currentError) -> "额度不足402·已跳过该接口"
-                            timedOutBeforeFirstToken -> "超时已跳过"
+                            timedOutBeforeFirstToken -> "超时已跳过·${rec?.stageLabel() ?: "已切换"}"
                             rec?.status() == ModelHealthStatus.DISABLED ->
                                 "手动禁用"
                             rec?.status() == ModelHealthStatus.DAILY_PAUSED ->
-                                "今日停用·明日复测"
+                                "禁闭1天"
                             rec?.status() == ModelHealthStatus.QUARANTINED ->
-                                "已入小黑屋${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
+                                "${rec.stageLabel()}(剩余${ModelHealthManager.formatDurationCompact(rec.remainingMs())})"
                             rec?.status() == ModelHealthStatus.COOLDOWN ->
-                                "冷冻${ModelHealthManager.formatDurationCompact(rec.remainingMs())}"
+                                "${rec.stageLabel()}(剩余${ModelHealthManager.formatDurationCompact(rec.remainingMs())})"
                             else -> currentError.take(24)
                         }
                         fallbackErrors.add("${candidate.model} ($hint)")

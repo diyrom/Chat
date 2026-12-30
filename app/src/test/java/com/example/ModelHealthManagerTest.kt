@@ -38,80 +38,93 @@ class ModelHealthManagerTest {
     }
 
     @Test
-    fun rapidFailuresDoNotConsumeDailySlotsAndThreeSpacedFailuresPauseUntilTomorrow() {
-        var now = localTimeMs(2026, Calendar.DECEMBER, 28, 9, 0)
+    fun followsExactThreeHourOneDaySevenDayFifteenDayCycleAndResetsOnDaySixteen() {
+        var now = localTimeMs(2026, Calendar.DECEMBER, 1, 9, 0)
         val store = InMemoryPersistence()
         val mgr = ModelHealthManager(store, clock = { now })
 
-        // Burst within 2 hours only consumes 1 daily slot while failureCount escalates
-        val r1 = mgr.recordFailure("p1", "gpt-4o-mini", "请求过于频繁 (429)")!!
+        // Stage 1: first failure/timeout -> locked for 3 hours
+        val r1 = mgr.recordFailure("p1", "gpt-4o-mini", "响应超时 (15s)")!!
+        assertEquals(1, r1.quarantineStage)
         assertEquals(ModelHealthStatus.COOLDOWN, r1.status(now))
-        assertEquals(1, r1.effectiveDailySlots(now))
-        assertEquals(1, r1.failureCount)
-        assertFalse(r1.permanentlyDisabled)
-
-        now += 15 * ModelHealthManager.MINUTE_MS // 09:15 (< 2h)
-        val r2 = mgr.recordFailure("p1", "gpt-4o-mini", "429 rate limit")!!
-        assertEquals(1, r2.effectiveDailySlots(now))
-        assertEquals(2, r2.failureCount)
-        assertEquals(30 * ModelHealthManager.MINUTE_MS, r2.lastCooldownDurationMs)
-
-        now += 40 * ModelHealthManager.MINUTE_MS // 09:55 (< 2h)
-        val r3 = mgr.recordFailure("p1", "gpt-4o-mini", "503 unavailable")!!
-        assertEquals(1, r3.effectiveDailySlots(now))
-        assertEquals(3, r3.failureCount)
-        assertEquals(2 * ModelHealthManager.HOUR_MS, r3.lastCooldownDurationMs)
-
-        // Slot 2 after >= 2h gap
-        now = localTimeMs(2026, Calendar.DECEMBER, 28, 11, 30)
-        val r4 = mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")!!
-        assertEquals(2, r4.effectiveDailySlots(now))
-        assertEquals(4, r4.failureCount)
-        assertEquals(ModelHealthStatus.COOLDOWN, r4.status(now))
-
-        // Slot 3 after >= 2h gap -> DAILY_PAUSED until tomorrow midnight (never permanently disabled)
-        now = localTimeMs(2026, Calendar.DECEMBER, 28, 16, 0)
-        val r5 = mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")!!
-        assertEquals(3, r5.effectiveDailySlots(now))
-        assertEquals(5, r5.failureCount)
-        assertFalse(r5.permanentlyDisabled)
-        assertEquals(ModelHealthStatus.DAILY_PAUSED, r5.status(now))
+        assertEquals("禁闭3小时", r1.stageLabel(now))
+        assertEquals(ModelHealthManager.THREE_HOURS_MS, r1.lastCooldownDurationMs)
         assertTrue(mgr.getModelsDueForRecheck(ModelHealthManager.DAY_MS, now).isEmpty())
 
-        // Next calendar day: daily slots reset to 0, cumulative failureCount preserved, model re-enters DUE_RECHECK
-        val day2 = localTimeMs(2026, Calendar.DECEMBER, 29, 8, 0)
-        val reloaded = ModelHealthManager(store, clock = { day2 })
-        val recDay2 = reloaded.getRecord("p1", "gpt-4o-mini")!!
-        assertEquals(5, recDay2.failureCount)
-        assertEquals(0, recDay2.effectiveDailySlots(day2))
-        assertEquals(ModelHealthStatus.DUE_RECHECK, recDay2.status(day2))
-        assertEquals(1, reloaded.getModelsDueForRecheck(ModelHealthManager.DAY_MS, day2).size)
+        // Failure inside the active 3h window must NOT escalate early
+        now += 30 * ModelHealthManager.MINUTE_MS
+        val still1 = mgr.recordFailure("p1", "gpt-4o-mini", "429 rate limit")!!
+        assertEquals(1, still1.quarantineStage)
+        assertEquals(ModelHealthStatus.COOLDOWN, still1.status(now))
 
-        // Success clears all failure history
+        // Stage 2: 4th hour onward -> still fails -> locked for 1 day (24h)
+        now += 3 * ModelHealthManager.HOUR_MS
+        val r2 = mgr.recordFailure("p1", "gpt-4o-mini", "429 rate limit")!!
+        assertEquals(2, r2.quarantineStage)
+        assertEquals(ModelHealthStatus.DAILY_PAUSED, r2.status(now))
+        assertEquals("禁闭1天", r2.stageLabel(now))
+        assertEquals(ModelHealthManager.DAY_MS, r2.lastCooldownDurationMs)
+        assertTrue(mgr.getModelsDueForRecheck(ModelHealthManager.DAY_MS, now + 12 * ModelHealthManager.HOUR_MS).isEmpty())
+
+        // Stage 3: next day retry -> still fails -> locked for 3 hours
+        now += ModelHealthManager.DAY_MS + ModelHealthManager.MINUTE_MS
+        val r3 = mgr.recordFailure("p1", "gpt-4o-mini", "503 unavailable")!!
+        assertEquals(3, r3.quarantineStage)
+        assertEquals(ModelHealthStatus.COOLDOWN, r3.status(now))
+        assertEquals("禁闭3小时", r3.stageLabel(now))
+        assertEquals(ModelHealthManager.THREE_HOURS_MS, r3.lastCooldownDurationMs)
+
+        // Stage 4: Day 2, 4th hour onward -> still fails -> locked for 7 full days
+        now += ModelHealthManager.THREE_HOURS_MS + ModelHealthManager.MINUTE_MS
+        val r4 = mgr.recordFailure("p1", "gpt-4o-mini", "429 quota")!!
+        assertEquals(4, r4.quarantineStage)
+        assertEquals(ModelHealthStatus.QUARANTINED, r4.status(now))
+        assertEquals("禁闭7天", r4.stageLabel(now))
+        assertEquals(ModelHealthManager.SEVEN_DAYS_MS, r4.lastCooldownDurationMs)
+        assertTrue(mgr.getModelsDueForRecheck(ModelHealthManager.DAY_MS, now + 6 * ModelHealthManager.DAY_MS).isEmpty())
+
+        // Stage 5: after 7 full days -> still fails -> locked for 15 full days
+        now += ModelHealthManager.SEVEN_DAYS_MS + ModelHealthManager.MINUTE_MS
+        val r5 = mgr.recordFailure("p1", "gpt-4o-mini", "404 model not found")!!
+        assertEquals(5, r5.quarantineStage)
+        assertEquals(ModelHealthStatus.QUARANTINED, r5.status(now))
+        assertEquals("禁闭15天", r5.stageLabel(now))
+        assertEquals(ModelHealthManager.FIFTEEN_DAYS_MS, r5.lastCooldownDurationMs)
+        assertTrue(mgr.getModelsDueForRecheck(ModelHealthManager.DAY_MS, now + 14 * ModelHealthManager.DAY_MS).isEmpty())
+
+        // Day 16+ after 15-day lock expires: persistence reload still remembers, failure restarts at Stage 1 (3h)
+        now += ModelHealthManager.FIFTEEN_DAYS_MS + ModelHealthManager.MINUTE_MS
+        val reloaded = ModelHealthManager(store, clock = { now })
+        assertEquals(ModelHealthStatus.DUE_RECHECK, reloaded.getRecord("p1", "gpt-4o-mini")?.status(now))
+        val restart = reloaded.recordFailure("p1", "gpt-4o-mini", "timeout")!!
+        assertEquals(1, restart.quarantineStage)
+        assertEquals("禁闭3小时", restart.stageLabel(now))
+        assertEquals(ModelHealthManager.THREE_HOURS_MS, restart.lastCooldownDurationMs)
+
+        // Any success clears the record completely
         assertTrue(reloaded.recordSuccess("p1", "gpt-4o-mini"))
         assertNull(reloaded.getRecord("p1", "gpt-4o-mini"))
     }
 
     @Test
-    fun notFound404DoesNotPermanentlyDisableAndIgnoresBadApiKey() {
+    fun notFound404UsesUnifiedCycleAndIgnoresBadApiKey() {
         val now = localTimeMs(2026, Calendar.DECEMBER, 28, 10, 0)
         val mgr = ModelHealthManager(InMemoryPersistence(), clock = { now })
 
         // 401 bad API key should NOT freeze the model
         assertNull(mgr.recordFailure("p1", "gemini-2.5-flash", "API Key 无效或未授权 (401)"))
 
-        // 403 model/region forbidden SHOULD freeze the model so auto-route skips it
+        // 403 model/region forbidden SHOULD freeze the model for 3 hours
         val forbidden = mgr.recordFailure("p1", "restricted-model", "无权限访问 (403)")
         assertNotNull(forbidden)
         assertEquals(ModelHealthStatus.COOLDOWN, forbidden!!.status(now))
+        assertEquals(ModelHealthManager.THREE_HOURS_MS, forbidden.lastCooldownDurationMs)
 
-        // 404 ladder escalates cooldown durations but stays recoverable
-        assertEquals(30 * ModelHealthManager.MINUTE_MS, mgr.recordFailure("p1", "bad-model", "模型不存在 (404)")!!.lastCooldownDurationMs)
-        assertEquals(2 * ModelHealthManager.HOUR_MS, mgr.recordFailure("p1", "bad-model", "404")!!.lastCooldownDurationMs)
-        val third = mgr.recordFailure("p1", "bad-model", "404")!!
-        assertFalse(third.permanentlyDisabled)
-        assertEquals(ModelHealthStatus.COOLDOWN, third.status(now))
-        assertEquals(ModelHealthManager.SIX_HOURS_MS, third.lastCooldownDurationMs)
+        // 404 follows the exact same 3-hour first-stage lock
+        val notFound = mgr.recordFailure("p1", "bad-model", "模型不存在 (404)")!!
+        assertFalse(notFound.permanentlyDisabled)
+        assertEquals(ModelHealthStatus.COOLDOWN, notFound.status(now))
+        assertEquals(ModelHealthManager.THREE_HOURS_MS, notFound.lastCooldownDurationMs)
     }
 
     @Test

@@ -113,9 +113,9 @@ object ModelCatalogInspector {
                 val note = when (status) {
                     ModelHealthStatus.HEALTHY -> ""
                     ModelHealthStatus.DISABLED -> rec?.lastError?.take(40).orEmpty().ifBlank { "手动禁用" }
-                    ModelHealthStatus.QUARANTINED -> "7天禁用中"
-                    ModelHealthStatus.DAILY_PAUSED -> "今日停用·明日复测"
-                    ModelHealthStatus.COOLDOWN -> "临时冷却中"
+                    ModelHealthStatus.QUARANTINED -> rec?.stageLabel(nowMs) ?: "长周期禁闭"
+                    ModelHealthStatus.DAILY_PAUSED -> "禁闭1天"
+                    ModelHealthStatus.COOLDOWN -> "禁闭3小时"
                     ModelHealthStatus.DUE_RECHECK -> "待复测"
                 }
                 result.add(
@@ -285,7 +285,7 @@ object ModelCatalogInspector {
 
         return buildString {
             append(if (focusVideoOnly) "### 视频生成模型专项检测结果\n\n" else "### OmniChat 全量模型自动检测与解析报告\n\n")
-            append("已直接读取 App 内 **${readyProviders.size}** 个可用接口、共 **${items.size}** 个模型（正常 **$healthyCount** / 临时停用或待复测 **$pausedOrCoolCount** / 7天禁用 **$quarantinedCount** / 手动禁用 **$disabledCount**）：\n\n")
+            append("已直接读取 App 内 **${readyProviders.size}** 个可用接口、共 **${items.size}** 个模型（正常 **$healthyCount** / 禁闭中或待复测 **$pausedOrCoolCount** / 长周期禁闭 **$quarantinedCount** / 手动禁用 **$disabledCount**）：\n\n")
 
             if (refreshSummaries.isNotEmpty()) {
                 append("**接口连通性实时刷新**\n")
@@ -428,9 +428,9 @@ object ModelCatalogInspector {
         return when (info.healthStatus) {
             ModelHealthStatus.HEALTHY -> ""
             ModelHealthStatus.DISABLED -> " · 手动禁用"
-            ModelHealthStatus.QUARANTINED -> " · 7天禁用"
-            ModelHealthStatus.DAILY_PAUSED -> " · 今日停用"
-            ModelHealthStatus.COOLDOWN -> " · 冷却中"
+            ModelHealthStatus.QUARANTINED -> " · 长周期禁闭"
+            ModelHealthStatus.DAILY_PAUSED -> " · 禁闭1天"
+            ModelHealthStatus.COOLDOWN -> " · 禁闭3小时"
             ModelHealthStatus.DUE_RECHECK -> " · 待复测"
         }
     }
