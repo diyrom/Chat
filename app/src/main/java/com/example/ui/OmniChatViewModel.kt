@@ -1291,6 +1291,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                             append(inv)
                                         }
                                     }
+                                    if (latestUserPrompt.length >= 80) {
+                                        if (isNotEmpty()) append("\n\n")
+                                        append("[审题要求] 请完整逐字阅读用户的全部已知条件、新旧变化和已经尝试/排除的操作，切勿遗漏关键前提，也不要重复建议用户已经做过或明确否定的方案；如信息仍有矛盾或不足，请直接指出还需要验证的具体变量。")
+                                    }
                                 }
                                 AiApiClient.streamChat(
                                     provider = candidate.provider,

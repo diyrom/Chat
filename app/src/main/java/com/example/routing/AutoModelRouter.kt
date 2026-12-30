@@ -214,13 +214,26 @@ object AutoModelRouter {
         )
         if (!isInquiry && imageReq.any { lower.contains(it) }) return RouteTaskType.IMAGE_GEN
 
-        // Deep reasoning request
+        // Deep reasoning / multi-condition diagnostic & troubleshooting request
         val reasoningReq = listOf(
             "证明", "推导", "奥数", "数学题", "逻辑推理", "深入分析", "深度思考",
             "算法复杂度", "系统架构设计", "架构权衡", "分步推理", "rigorous proof",
             "step by step proof", "prove that"
         )
         if (reasoningReq.any { lower.contains(it) }) return RouteTaskType.DEEP_REASONING
+
+        val diagnosticTerms = listOf(
+            "分析", "排查", "诊断", "故障", "不确定", "旧", "新方案", "旧方案",
+            "测试", "结果", "但是", "还是", "对比", "区别", "权衡", "原因",
+            "主板", "电源", "显卡", "内存", "硬盘", "cpu", "掉电", "重启", "风扇"
+        )
+        val trimmedLen = prompt.trim().length
+        val diagnosticHits = diagnosticTerms.count { lower.contains(it) }
+        if ((trimmedLen >= 75 && diagnosticHits >= 2) ||
+            (trimmedLen >= 140 && (lower.contains("分析") || lower.contains("排查") || lower.contains("怎么办") || lower.contains("怎么解决") || lower.contains("为什么") || lower.contains("不确定") || lower.contains("？") || lower.contains("?")))
+        ) {
+            return RouteTaskType.DEEP_REASONING
+        }
 
         // Coding request
         val codingReq = listOf(
