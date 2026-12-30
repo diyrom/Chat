@@ -34,11 +34,11 @@ data class WorkspaceToolResult(
  * and listing project structure without sending the entire 800KB archive on every turn.
  */
 object WorkspaceAgent {
-    const val MAX_AGENT_ROUNDS = 10
-    const val DEFAULT_READ_LINES = 600
-    const val MAX_READ_LINES = 900
-    private const val MAX_TOOL_OUTPUT_CHARS = 36_000
-    private const val MAX_SEARCH_HITS = 40
+    const val MAX_AGENT_ROUNDS = 30
+    const val DEFAULT_READ_LINES = 1200
+    const val MAX_READ_LINES = 1800
+    private const val MAX_TOOL_OUTPUT_CHARS = 64_000
+    private const val MAX_SEARCH_HITS = 60
     private const val MAX_SEARCH_QUERY_LEN = 80
     private const val MAX_SINGLE_FILE_READ_BYTES = 2L * 1024 * 1024 // 2 MB
 
@@ -354,11 +354,11 @@ object WorkspaceAgent {
     }
 
     const val FORCE_FINALIZE_PROMPT =
-        "【已停止继续读取工具 — 请立刻收尾并输出修复补丁】\n" +
-            "你已经读取了足够多的项目代码，现在不要再调用任何 <<<READ_FILE:...>>> / <<<SEARCH:...>>> / <tool_call> 工具。\n" +
-            "请立刻基于上面已经真实读取到的文件内容：\n" +
-            "1) 简明列出确认存在的安全或逻辑问题；\n" +
-            "2) 直接使用下方协议输出实际修改，让 App 立刻为你自动重打包新 ZIP：\n" +
+        "【已停止继续读取工具 — 请立刻收尾并输出完整最终结果】\n" +
+            "你已经读取了足够多的项目代码，现在不要再调用任何 <<<READ_FILE:...>>> / <<<SEARCH:...>>> / <tool_call> 工具，也不要只停留在思考过程里。\n" +
+            "请立刻基于上面已经真实读取到的文件内容，按用户原始要求完整输出：\n" +
+            "• 若用户要求的是**安全审计 / 代码分析 / 报告**（未要求改代码）：请直接输出结构清晰的完整中文报告（包含风险等级、具体文件路径与行号、证据片段、整改建议及未读完文件说明），切勿留空。\n" +
+            "• 若用户要求的是**修复代码 / 新增功能**：请简明列出问题，并直接用下方协议输出实际修改，让 App 自动重打包新 ZIP：\n" +
             "   • 精准局部补丁（推荐大文件）：\n" +
             "     <<<PATCH:相对路径>>>\n<<<SEARCH>>>\n原有代码片段（须与文件原文完全一致）\n<<<REPLACE>>>\n修改后代码片段\n<<<END_PATCH>>>\n" +
             "   • 整文件替换/新增（适合小文件）：\n" +

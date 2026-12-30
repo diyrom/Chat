@@ -100,6 +100,24 @@ object WebFetchHelper {
         }
     }
 
+    /**
+     * For chat web reading: always try the phone's own local direct network FIRST.
+     * Only if direct access fails and the user configured an HTTP/SOCKS proxy or
+     * Hong Kong remote gateway, automatically fall back to that server.
+     */
+    suspend fun fetchPagePreferLocal(
+        targetUrl: String,
+        config: WebFetchConfig
+    ): WebFetchResult {
+        val directRes = fetchPage(targetUrl, config.copy(mode = BrowserProxyMode.DIRECT))
+        if (directRes.ok && directRes.readableText.isNotBlank()) return directRes
+        if (config.mode == BrowserProxyMode.DIRECT) return directRes
+        val fallbackRes = fetchPage(targetUrl, config)
+        return if (fallbackRes.ok) fallbackRes else fallbackRes.copy(
+            errorMessage = "手机直连失败（${directRes.errorMessage ?: "无响应"}），回退${fallbackRes.viaLabel}也失败（${fallbackRes.errorMessage ?: "无响应"}）"
+        )
+    }
+
     suspend fun fetchPage(
         targetUrl: String,
         config: WebFetchConfig

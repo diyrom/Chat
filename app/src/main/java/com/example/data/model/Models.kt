@@ -198,7 +198,7 @@ data class ProviderConfig(
     val videoModel: String = "",
     val videoEndpoint: String = "",
     val temperature: Float = 0.7f,
-    val maxTokens: Int = 4096,
+    val maxTokens: Int = 16384,
     val systemPrompt: String = "",
     val isActive: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()

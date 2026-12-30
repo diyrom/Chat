@@ -1341,7 +1341,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 } else null
                 if (directPageUrl != null && prefs.autoWebSearchEnabled) {
                     patchActiveStream(conversationId, text = "正在读取网页正文…", reasoning = "")
-                    val pageRes = WebFetchHelper.fetchPage(directPageUrl, fetchCfg)
+                    val pageRes = WebFetchHelper.fetchPagePreferLocal(directPageUrl, fetchCfg)
                     if (pageRes.ok && pageRes.readableText.isNotBlank()) {
                         val pageTitle = pageRes.title.ifBlank { directPageUrl }
                         webSearchContext = buildString {
@@ -1394,18 +1394,20 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         .any { it.provider.id !in skippedAuthProviders }
                     val canFastFail = allowFallbackOnError && hasRemainingCandidate
                     val firstTokenTimeoutMs = when {
-                        !canFastFail -> 90_000L
-                        AutoModelRouter.isReasoningModel(candidate.model) -> 28_000L
-                        else -> 15_000L
+                        !canFastFail -> 180_000L
+                        AutoModelRouter.isReasoningModel(candidate.model) -> 32_000L
+                        else -> 18_000L
                     }
 
                     var firstTokenReceived = false
                     var timedOutBeforeFirstToken = false
+                    var didForceWrapUp = false
 
                     val maxRounds = if (activeProjectDir != null) WorkspaceAgent.MAX_AGENT_ROUNDS else 1
                     var round = 0
                     while (round <= maxRounds) {
                         round++
+                        val roundFirstTokenTimeoutMs = if (round == 1) firstTokenTimeoutMs else 300_000L
                         rawContentBuilder.clear()
                         errorMsg = null
                         firstTokenReceived = false
@@ -1528,7 +1530,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                 }
                             }
                             val watchdogJob = launch {
-                                delay(firstTokenTimeoutMs)
+                                delay(roundFirstTokenTimeoutMs)
                                 if (!firstTokenReceived && collectJob.isActive) {
                                     timedOutBeforeFirstToken = true
                                     collectJob.cancel()
@@ -1554,12 +1556,14 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                             break
                         }
 
-                        // If we're at the final round and the AI still didn't produce patches (e.g. kept reading),
+                        // If we're at the final round and the AI still didn't produce a final answer,
                         // run one explicit wrap-up turn that forbids further tool calls.
                         if (round == maxRounds) {
                             val stillWantsTools = WorkspaceAgent.parseToolCalls(roundCleanContent).isNotEmpty()
-                            if (stillWantsTools && toolTraceLines.isNotEmpty()) {
-                                val wrapMsg = "> 已完成代码读取，正在汇总问题并生成修复补丁与打包…"
+                            val cleanNoTools = WorkspaceAgent.stripToolCallMarkup(roundCleanContent)
+                            if (!didForceWrapUp && toolTraceLines.isNotEmpty() && (stillWantsTools || cleanNoTools.isBlank())) {
+                                didForceWrapUp = true
+                                val wrapMsg = "> 已完成代码读取，正在汇总问题并生成最终报告/补丁…"
                                 toolTraceLines.add(wrapMsg)
                                 patchActiveStream(
                                     conversationId = conversationId,
@@ -1571,8 +1575,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                         id = UUID.randomUUID().toString(),
                                         conversationId = conversationId,
                                         role = "assistant",
-                                        content = WorkspaceAgent.stripToolCallMarkup(roundCleanContent)
-                                            .ifBlank { "已完成代码读取，准备汇总修复。" },
+                                        content = cleanNoTools.ifBlank { "已完成代码读取，准备汇总最终报告。" },
                                         timestamp = System.currentTimeMillis()
                                     )
                                 )
@@ -1600,6 +1603,41 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         }
 
                         if (toolCalls.isEmpty()) {
+                            val cleanNoTools = WorkspaceAgent.stripToolCallMarkup(roundCleanContent)
+                            // Prevent silent empty stops when model exhausted thinking tokens or repeated old tool calls!
+                            if (!didForceWrapUp && toolTraceLines.isNotEmpty() && (cleanNoTools.isBlank() || rawToolCalls.isNotEmpty())) {
+                                didForceWrapUp = true
+                                val wrapMsg = if (rawToolCalls.isNotEmpty()) {
+                                    "> 检测到重复读取相同代码段，已自动收尾并生成最终报告…"
+                                } else {
+                                    "> 已完成深度分析思考，正在输出完整最终报告…"
+                                }
+                                toolTraceLines.add(wrapMsg)
+                                patchActiveStream(
+                                    conversationId = conversationId,
+                                    text = toolTraceLines.joinToString("\n"),
+                                    reasoning = explicitReasoningBuilder.toString()
+                                )
+                                agentHistory.add(
+                                    MessageEntity(
+                                        id = UUID.randomUUID().toString(),
+                                        conversationId = conversationId,
+                                        role = "assistant",
+                                        content = cleanNoTools.ifBlank { "已完成代码分析，准备直接输出最终结果。" },
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                                agentHistory.add(
+                                    MessageEntity(
+                                        id = UUID.randomUUID().toString(),
+                                        conversationId = conversationId,
+                                        role = "user",
+                                        content = WorkspaceAgent.FORCE_FINALIZE_PROMPT,
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                                continue
+                            }
                             break
                         }
 
@@ -1716,7 +1754,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 val cleanDisplayRaw = if (repetitionAborted) {
                     WorkspaceAgent.stripToolCallMarkup(rawParsedContent).take(400).trimEnd()
                 } else {
-                    rawParsedContent
+                    WorkspaceAgent.stripToolCallMarkup(rawParsedContent)
                 }
                 val parsedContent = buildString {
                     if (webSearchTraceLine.isNotBlank()) {

@@ -112,10 +112,12 @@ class WebSearchHelperTest {
         val report = WebSearchHelper.buildCapabilityStatusReport(autoWebSearchEnabled = true, config = gwCfg)
         assertTrue(report.contains("已内置可用"))
         assertTrue(report.contains("已开启"))
-        assertTrue(report.contains("香港服务器网页网关（已配置）"))
+        assertTrue(report.contains("优先手机本地直连"))
+        assertTrue(report.contains("香港服务器网页网关"))
 
         val sysCtx = WebSearchHelper.buildRuntimeCapabilitySystemContext(autoWebSearchEnabled = true, config = gwCfg)
         assertTrue(sysCtx.contains("OmniChat 运行时能力状态"))
+        assertTrue(sysCtx.contains("优先手机本地直连"))
         assertTrue(sysCtx.contains("切勿声称没有联网"))
     }
 }

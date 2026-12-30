@@ -46,9 +46,9 @@ data class ConnectionTestResult(
 
 object AiApiClient {
     val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(600, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
@@ -259,7 +259,7 @@ object AiApiClient {
                 put("temperature", provider.temperature.toDouble())
             }
             if (provider.maxTokens > 0) {
-                put("max_tokens", provider.maxTokens)
+                put("max_tokens", provider.maxTokens.coerceAtLeast(8192))
             }
             if (streamEnabled) {
                 put("stream_options", JSONObject().put("include_usage", true))
@@ -420,7 +420,7 @@ object AiApiClient {
             }
             put("generationConfig", JSONObject().apply {
                 put("temperature", provider.temperature.toDouble())
-                if (provider.maxTokens > 0) put("maxOutputTokens", provider.maxTokens)
+                if (provider.maxTokens > 0) put("maxOutputTokens", provider.maxTokens.coerceAtLeast(8192))
             })
         }
 
@@ -575,7 +575,7 @@ object AiApiClient {
         val bodyJson = JSONObject().apply {
             put("model", model)
             put("messages", messagesArr)
-            put("max_tokens", if (provider.maxTokens > 0) provider.maxTokens else 4096)
+            put("max_tokens", if (provider.maxTokens > 0) provider.maxTokens.coerceAtLeast(8192) else 8192)
             put("stream", streamEnabled)
             put("temperature", provider.temperature.toDouble())
             val effectiveSystem = provider.systemPrompt.ifBlank { systemPrompt }.trim()
