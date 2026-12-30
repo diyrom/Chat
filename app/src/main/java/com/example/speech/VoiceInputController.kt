@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -39,7 +41,10 @@ data class VoiceInputState(
     val statusHint: String = "",
     val errorMessage: String? = null,
     val needsSystemFallback: Boolean = false,
-    val suggestDownloadSherpa: Boolean = false
+    val suggestDownloadSherpa: Boolean = false,
+    val elapsedSeconds: Int = 0,
+    val remainingSeconds: Int = -1,
+    val maxDurationSeconds: Int = 120
 )
 
 /**
@@ -51,6 +56,7 @@ class VoiceInputController(
     context: Context,
     private val sttCoordinator: SttEngineCoordinator,
     private val sttModeProvider: () -> SttMode,
+    private val maxDurationSecondsProvider: () -> Int = { DEFAULT_MAX_DURATION_SECONDS },
     private val onNotice: (String) -> Unit = {},
     private val onFinalResult: (String) -> Unit
 ) {
@@ -143,6 +149,9 @@ class VoiceInputController(
             SttMode.SYSTEM_NATIVE -> "本机系统语音"
         }
 
+        val maxDurationSec = maxDurationSecondsProvider().coerceIn(30, 180)
+        val maxDurationMs = maxDurationSec * 1000L
+
         _state.update {
             it.copy(
                 isListening = true,
@@ -152,20 +161,26 @@ class VoiceInputController(
                 rmsDb = 0f,
                 languageMode = languageMode,
                 activeSourceLabel = modeLabel,
-                statusHint = "正在聆听…说完点停止立即转写",
+                statusHint = "正在聆听…最长 $maxDurationSec 秒，说完点停止转写",
                 errorMessage = null,
                 needsSystemFallback = false,
-                suggestDownloadSherpa = false
+                suggestDownloadSherpa = false,
+                elapsedSeconds = 0,
+                remainingSeconds = -1,
+                maxDurationSeconds = maxDurationSec
             )
         }
 
         captureJob = scope.launch(Dispatchers.IO) {
             val readBuf = ShortArray(1600) // 100ms at 16kHz
+            var toneGen: ToneGenerator? = null
             try {
                 recorder.startRecording()
                 var lastVoiceAt = System.currentTimeMillis()
                 var heardSpeech = false
                 val startAt = lastVoiceAt
+                var lastElapsedSec = 0
+                var lastBeepRemainSec = -1
 
                 while (isActive && _state.value.isListening) {
                     val read = recorder.read(readBuf, 0, readBuf.size)
@@ -176,24 +191,51 @@ class VoiceInputController(
                         }
                         val rms = SttAudioUtils.computeRmsDb(readBuf, read)
                         val now = System.currentTimeMillis()
-                        if (rms >= 3.2f) {
+                        if (rms >= 3.0f) {
                             heardSpeech = true
                             lastVoiceAt = now
                         }
-                        _state.update { st ->
-                            st.copy(
-                                rmsDb = rms,
-                                partialText = if (heardSpeech) "已捕获语音，停顿或点停止即刻识别..." else ""
-                            )
+                        val elapsedMs = now - startAt
+                        val elapsedSec = (elapsedMs / 1000L).toInt()
+                        val remainMs = (maxDurationMs - elapsedMs).coerceAtLeast(0L)
+                        val remainSec = if (remainMs <= COUNTDOWN_WARN_MS) {
+                            ((remainMs + 999L) / 1000L).toInt().coerceIn(1, 10)
+                        } else -1
+
+                        if (remainSec in 1..10 && remainSec != lastBeepRemainSec) {
+                            lastBeepRemainSec = remainSec
+                            runCatching {
+                                val gen = toneGen ?: ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70).also { toneGen = it }
+                                gen.startTone(ToneGenerator.TONE_PROP_BEEP, 90)
+                            }
                         }
-                        // Gentle auto-stop after 2.0s trailing silence once speech started (up to 45s max)
-                        if (heardSpeech && (now - lastVoiceAt) >= 2000L && (now - startAt) >= 1200L) {
+
+                        if (elapsedSec != lastElapsedSec || remainSec != _state.value.remainingSeconds) {
+                            lastElapsedSec = elapsedSec
+                            _state.update { st ->
+                                st.copy(
+                                    rmsDb = rms,
+                                    elapsedSeconds = elapsedSec,
+                                    remainingSeconds = remainSec,
+                                    partialText = when {
+                                        remainSec in 1..10 -> "录音即将结束 · 滴 $remainSec 秒"
+                                        heardSpeech -> "已持续 ${formatDuration(elapsedSec)} / ${formatDuration(maxDurationSec)}，停顿 5 秒或点停止转写"
+                                        else -> "等待说话…最长 ${formatDuration(maxDurationSec)}"
+                                    }
+                                )
+                            }
+                        } else {
+                            _state.update { st -> st.copy(rmsDb = rms) }
+                        }
+
+                        // Relaxed auto-stop after 5.0s trailing silence so long 1-2 minute dictation is never cut off mid-thought
+                        if (heardSpeech && (now - lastVoiceAt) >= TRAILING_SILENCE_STOP_MS && elapsedMs >= 1500L) {
                             withContext(Dispatchers.Main) {
                                 stopAndTranscribe()
                             }
                             break
                         }
-                        if ((now - startAt) >= 45_000L) {
+                        if (elapsedMs >= maxDurationMs) {
                             withContext(Dispatchers.Main) {
                                 stopAndTranscribe()
                             }
@@ -210,11 +252,14 @@ class VoiceInputController(
                             isListening = false,
                             isProcessing = false,
                             rmsDb = 0f,
+                            elapsedSeconds = 0,
+                            remainingSeconds = -1,
                             errorMessage = e.message ?: "录音中断"
                         )
                     }
                 }
             } finally {
+                runCatching { toneGen?.release() }
                 runCatching {
                     if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         recorder.stop()
@@ -324,7 +369,9 @@ class VoiceInputController(
                 partialText = "",
                 rmsDb = 0f,
                 statusHint = "",
-                errorMessage = null
+                errorMessage = null,
+                elapsedSeconds = 0,
+                remainingSeconds = -1
             )
         }
     }
@@ -451,6 +498,15 @@ class VoiceInputController(
     }
 
     companion object {
+        const val DEFAULT_MAX_DURATION_SECONDS = 120
+        const val COUNTDOWN_WARN_MS = 10_000L
+        const val TRAILING_SILENCE_STOP_MS = 5_000L
+
+        fun formatDuration(seconds: Int): String {
+            val s = seconds.coerceAtLeast(0)
+            return String.format(java.util.Locale.US, "%02d:%02d", s / 60, s % 60)
+        }
+
         fun buildRecognizerIntent(mode: VoiceLanguageMode): Intent =
             Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -458,8 +514,8 @@ class VoiceInputController(
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, mode.primaryLocale)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, mode.primaryLocale)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
                 if (mode == VoiceLanguageMode.AUTO_ZH_EN) {
                     putStringArrayListExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayListOf("en-US"))
                     putExtra(RecognizerIntent.EXTRA_PROMPT, "请说简体中文或英语...")

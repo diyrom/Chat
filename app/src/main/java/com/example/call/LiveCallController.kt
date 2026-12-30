@@ -3,8 +3,10 @@ package com.example.call
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import com.example.speech.SttAudioUtils
 import com.example.speech.SttEngineCoordinator
 import com.example.speech.SttMode
@@ -509,6 +511,7 @@ class LiveCallController(
                 var voicedChunks = 0
                 var resumeStreak = 0
                 var lastDisplayedCountdownSec = -1
+                var utteranceToneGen: ToneGenerator? = null
                 var consecutiveBadReads = 0
                 var consecutiveAllZeros = 0
                 var needsSourceFallback = false
@@ -633,7 +636,20 @@ class LiveCallController(
                             }
                             val silenceMs = now - lastVoiceAt
                             val durMs = now - speechStartAt
-                            if (silenceMs >= 500L) {
+                            val remainCapMs = (MAX_UTTERANCE_MS - durMs).coerceAtLeast(0L)
+                            if (remainCapMs <= 10_000L && silenceMs < 500L) {
+                                val sec = ((remainCapMs + 999L) / 1000L).toInt().coerceIn(1, 10)
+                                if (sec != lastDisplayedCountdownSec) {
+                                    lastDisplayedCountdownSec = sec
+                                    runCatching {
+                                        val gen = utteranceToneGen ?: ToneGenerator(AudioManager.STREAM_NOTIFICATION, 65).also { utteranceToneGen = it }
+                                        gen.startTone(ToneGenerator.TONE_PROP_BEEP, 85)
+                                    }
+                                    _state.update {
+                                        it.copy(statusDetail = "单次发言即将结束 · 滴 $sec 秒")
+                                    }
+                                }
+                            } else if (silenceMs >= 500L) {
                                 val remainSec = ((AUTO_SEND_SILENCE_MS - silenceMs + 999L) / 1000L)
                                     .toInt()
                                     .coerceIn(1, 3)
@@ -645,7 +661,7 @@ class LiveCallController(
                                 }
                             }
                             val manualFlush = forceFlushRequested.getAndSet(false)
-                            if (manualFlush || (silenceMs >= AUTO_SEND_SILENCE_MS && durMs >= 450L) || durMs >= 35_000L) {
+                            if (manualFlush || (silenceMs >= AUTO_SEND_SILENCE_MS && durMs >= 450L) || durMs >= MAX_UTTERANCE_MS) {
                                 val totalVoicedMs = voicedChunks * 100L
                                 val hasEnoughSpeech = if (manualFlush) {
                                     speechChunks.size >= 3
@@ -677,6 +693,8 @@ class LiveCallController(
                     needsSourceFallback = true
                 } finally {
                     userCurrentlySpeaking = false
+                    runCatching { utteranceToneGen?.release() }
+                    utteranceToneGen = null
                     runCatching {
                         if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
                         recorder.release()
@@ -891,6 +909,7 @@ class LiveCallController(
 
     companion object {
         const val AUTO_SEND_SILENCE_MS = 3500L
+        const val MAX_UTTERANCE_MS = 90_000L
 
         private val NOISE_FILLER_TOKENS = setOf(
             "啊", "是", "嘘", "嗯", "哦", "呃", "哎", "诶", "哈", "额",

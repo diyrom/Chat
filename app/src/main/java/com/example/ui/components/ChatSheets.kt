@@ -31,7 +31,9 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -79,6 +81,8 @@ import com.example.ui.theme.StatusGreen
 @Composable
 fun AttachmentPickerSheet(
     onDismiss: () -> Unit,
+    onTakePhoto: () -> Unit = {},
+    onRecordVideo: () -> Unit = {},
     onPickImage: () -> Unit,
     onPickDocument: () -> Unit,
     onPickCodeFile: () -> Unit,
@@ -103,11 +107,34 @@ fun AttachmentPickerSheet(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "使用系统安全选择器上传，无需申请全局存储权限",
+                text = "支持直接拍照、录像或从安全选择器上传，无需全局存储权限",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AttachOptionCard(
+                    icon = Icons.Rounded.PhotoCamera,
+                    title = "直接拍照",
+                    subtitle = "拍完直接发送识图",
+                    onClick = { onDismiss(); onTakePhoto() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("attach_camera_photo_button")
+                )
+                AttachOptionCard(
+                    icon = Icons.Rounded.Videocam,
+                    title = "直接录像",
+                    subtitle = "录制视频直接上传",
+                    onClick = { onDismiss(); onRecordVideo() },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("attach_camera_video_button")
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)

@@ -19,6 +19,7 @@ object AttachmentHelper {
     private const val MAX_IMAGE_DIM = 1280
     private const val MAX_TEXT_CHARS = 120_000
     private const val MAX_BINARY_BYTES = 8 * 1024 * 1024L // 8 MB inline safety guard
+    private const val MAX_VIDEO_BYTES = 25 * 1024 * 1024L // 25 MB recorded video safety guard
 
     private val CODE_EXTENSIONS = mapOf(
         "kt" to "kotlin", "kts" to "kotlin", "java" to "java",
@@ -130,6 +131,8 @@ object AttachmentHelper {
                         mimeType.contains("xml") ||
                         ext in TEXT_DOC_EXTENSIONS
 
+                    val isVideo = mimeType.startsWith("video/") || ext in setOf("mp4", "mov", "mkv", "webm", "3gp")
+                    val maxBytes = if (isVideo) MAX_VIDEO_BYTES else MAX_BINARY_BYTES
                     val rawBytes = resolver.openInputStream(uri)?.use { input ->
                         val out = ByteArrayOutputStream()
                         val buf = ByteArray(8192)
@@ -138,8 +141,8 @@ object AttachmentHelper {
                             val read = input.read(buf)
                             if (read <= 0) break
                             total += read
-                            if (total > MAX_BINARY_BYTES) {
-                                error("文件超过 8 MB 限制，请拆分或压缩后重试")
+                            if (total > maxBytes) {
+                                error(if (isVideo) "录像超过 25 MB 限制，请录制较短视频" else "文件超过 8 MB 限制，请拆分或压缩后重试")
                             }
                             out.write(buf, 0, read)
                         }
@@ -148,14 +151,21 @@ object AttachmentHelper {
 
                     FileOutputStream(outFile).use { it.write(rawBytes) }
 
-                    val textContent = if (isTextLike) {
-                        val decoded = String(rawBytes, Charsets.UTF_8)
-                        if (decoded.length > MAX_TEXT_CHARS) {
-                            decoded.take(MAX_TEXT_CHARS) + "\n\n... [内容过长，已自动截取前 $MAX_TEXT_CHARS 字符]"
-                        } else decoded
-                    } else ""
+                    val textContent = when {
+                        isTextLike -> {
+                            val decoded = String(rawBytes, Charsets.UTF_8)
+                            if (decoded.length > MAX_TEXT_CHARS) {
+                                decoded.take(MAX_TEXT_CHARS) + "\n\n... [内容过长，已自动截取前 $MAX_TEXT_CHARS 字符]"
+                            } else decoded
+                        }
+                        isVideo -> {
+                            val sizeMb = String.format(java.util.Locale.US, "%.2f", rawBytes.size / (1024f * 1024f))
+                            "[视频附件：$displayName，大小 ${sizeMb} MB，格式 $mimeType。如当前模型暂不直接支持视频输入，可告知用户改用「视频识物」或直接拍照发送关键画面。]"
+                        }
+                        else -> ""
+                    }
 
-                    val lineCount = if (textContent.isNotEmpty()) textContent.count { it == '\n' } + 1 else 0
+                    val lineCount = if (isTextLike && textContent.isNotEmpty()) textContent.count { it == '\n' } + 1 else 0
                     val language = detectLanguage(displayName).ifEmpty { if (ext == "md") "markdown" else "" }
 
                     ChatAttachment(
@@ -244,8 +254,19 @@ object AttachmentHelper {
             "csv" -> "text/csv"
             "json" -> "application/json"
             "xml" -> "application/xml"
+            "mp4" -> "video/mp4"
+            "mov" -> "video/quicktime"
+            "3gp" -> "video/3gpp"
+            "webm" -> "video/webm"
             else -> "text/plain"
         }
+    }
+
+    fun createTempCaptureFile(context: Context, isVideo: Boolean): File {
+        val dir = File(context.cacheDir, "camera").apply { if (!exists()) mkdirs() }
+        val ext = if (isVideo) "mp4" else "jpg"
+        val prefix = if (isVideo) "video_" else "photo_"
+        return File(dir, "$prefix${System.currentTimeMillis()}.$ext")
     }
 
     private fun extensionForLanguage(lang: String): String = when (lang.lowercase()) {

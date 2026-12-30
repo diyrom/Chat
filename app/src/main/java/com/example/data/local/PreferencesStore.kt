@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.browser.BrowserProxyMode
 import com.example.speech.SherpaDownloadSource
 import com.example.speech.SttMode
 import com.example.speech.VoiceLanguageMode
@@ -48,6 +49,15 @@ data class AppPreferences(
     val sherpaDownloadSource: SherpaDownloadSource = SherpaDownloadSource.AUTO_RACE,
     val sherpaCustomUrl: String = "",
     val sttLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO_ZH_EN,
+    val sttMaxDurationSeconds: Int = 120,
+    // Built-in Browser & Hong Kong Server Proxy Preferences (secrets stay in KeyVault)
+    val browserProxyMode: BrowserProxyMode = BrowserProxyMode.DIRECT,
+    val browserProxyHost: String = "",
+    val browserProxyPort: Int = 8080,
+    val browserProxyIsSocks: Boolean = false,
+    val browserProxyUsername: String = "",
+    val browserGatewayUrl: String = "",
+    val browserHomeUrl: String = "https://www.bing.com",
     // App Self-Update Preferences
     val appUpdateUrl: String = AppUpdater.DEFAULT_UPDATE_URL,
     val autoCheckAppUpdate: Boolean = true,
@@ -83,6 +93,14 @@ class PreferencesStore(private val context: Context) {
     private val keySherpaSource = stringPreferencesKey("sherpa_download_source")
     private val keySherpaCustomUrl = stringPreferencesKey("sherpa_custom_url")
     private val keySttLanguageMode = stringPreferencesKey("stt_language_mode")
+    private val keySttMaxDuration = intPreferencesKey("stt_max_duration_seconds")
+    private val keyBrowserProxyMode = stringPreferencesKey("browser_proxy_mode")
+    private val keyBrowserProxyHost = stringPreferencesKey("browser_proxy_host")
+    private val keyBrowserProxyPort = intPreferencesKey("browser_proxy_port")
+    private val keyBrowserProxyIsSocks = booleanPreferencesKey("browser_proxy_is_socks")
+    private val keyBrowserProxyUsername = stringPreferencesKey("browser_proxy_username")
+    private val keyBrowserGatewayUrl = stringPreferencesKey("browser_gateway_url")
+    private val keyBrowserHomeUrl = stringPreferencesKey("browser_home_url")
     private val keyAppUpdateUrl = stringPreferencesKey("app_update_url")
     private val keyAutoCheckAppUpdate = booleanPreferencesKey("auto_check_app_update")
     private val keyLastAppUpdateCheckAt = longPreferencesKey("last_app_update_check_at")
@@ -125,6 +143,16 @@ class PreferencesStore(private val context: Context) {
             sttLanguageMode = runCatching {
                 VoiceLanguageMode.valueOf(prefs[keySttLanguageMode] ?: VoiceLanguageMode.AUTO_ZH_EN.name)
             }.getOrDefault(VoiceLanguageMode.AUTO_ZH_EN),
+            sttMaxDurationSeconds = (prefs[keySttMaxDuration] ?: 120).coerceIn(30, 180),
+            browserProxyMode = runCatching {
+                BrowserProxyMode.valueOf(prefs[keyBrowserProxyMode] ?: BrowserProxyMode.DIRECT.name)
+            }.getOrDefault(BrowserProxyMode.DIRECT),
+            browserProxyHost = prefs[keyBrowserProxyHost].orEmpty(),
+            browserProxyPort = (prefs[keyBrowserProxyPort] ?: 8080).coerceIn(1, 65535),
+            browserProxyIsSocks = prefs[keyBrowserProxyIsSocks] ?: false,
+            browserProxyUsername = prefs[keyBrowserProxyUsername].orEmpty(),
+            browserGatewayUrl = prefs[keyBrowserGatewayUrl].orEmpty(),
+            browserHomeUrl = prefs[keyBrowserHomeUrl]?.takeIf { it.isNotBlank() } ?: "https://www.bing.com",
             appUpdateUrl = prefs[keyAppUpdateUrl]?.takeIf { it.isNotBlank() } ?: AppUpdater.DEFAULT_UPDATE_URL,
             autoCheckAppUpdate = prefs[keyAutoCheckAppUpdate] ?: true,
             lastAppUpdateCheckAt = prefs[keyLastAppUpdateCheckAt] ?: 0L,
@@ -238,5 +266,29 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setMemoryAutoLearnEnabled(enabled: Boolean) {
         context.dataStore.edit { it[keyMemoryAutoLearn] = enabled }
+    }
+
+    suspend fun setSttMaxDurationSeconds(seconds: Int) {
+        context.dataStore.edit { it[keySttMaxDuration] = seconds.coerceIn(30, 180) }
+    }
+
+    suspend fun setBrowserProxyConfig(
+        mode: BrowserProxyMode,
+        proxyHost: String,
+        proxyPort: Int,
+        proxyIsSocks: Boolean,
+        proxyUsername: String,
+        gatewayUrl: String,
+        homeUrl: String
+    ) {
+        context.dataStore.edit {
+            it[keyBrowserProxyMode] = mode.name
+            it[keyBrowserProxyHost] = proxyHost.trim()
+            it[keyBrowserProxyPort] = proxyPort.coerceIn(1, 65535)
+            it[keyBrowserProxyIsSocks] = proxyIsSocks
+            it[keyBrowserProxyUsername] = proxyUsername.trim()
+            it[keyBrowserGatewayUrl] = gatewayUrl.trim()
+            it[keyBrowserHomeUrl] = homeUrl.trim().ifBlank { "https://www.bing.com" }
+        }
     }
 }

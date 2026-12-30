@@ -41,6 +41,7 @@ import com.example.ui.AppScreen
 import com.example.ui.OmniChatViewModel
 import com.example.ui.components.YuyiSplashOverlay
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.InAppBrowserScreen
 import com.example.ui.screens.LiveCallOverlay
 import com.example.ui.screens.ProvidersScreen
 import com.example.ui.screens.SettingsScreen
@@ -156,6 +157,14 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onClearTtsCache = viewModel::clearTtsCache
                     )
 
+                    AppScreen.BROWSER -> InAppBrowserScreen(
+                        fetchConfig = viewModel.buildWebFetchConfig(),
+                        onBack = { viewModel.navigateTo(AppScreen.CHAT) },
+                        onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
+                        onSummarizePageInChat = viewModel::summarizeWebPageInChat,
+                        onShowToast = viewModel::showToast
+                    )
+
                     AppScreen.SETTINGS -> SettingsScreen(
                         preferences = state.preferences,
                         ttsState = ttsState,
@@ -185,6 +194,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         sttRuntimeStatus = sttRuntimeStatus,
                         onSttModeChange = viewModel::updateSttMode,
                         onSttLanguageChange = viewModel::updateSttLanguageMode,
+                        onSttMaxDurationChange = viewModel::updateSttMaxDurationSeconds,
                         onSherpaDownloadConfigChange = viewModel::updateSherpaDownloadConfig,
                         onDownloadOrUpdateSherpa = viewModel::downloadOrUpdateSherpaModel,
                         onCheckSherpaUpdate = viewModel::checkSherpaModelUpdate,
@@ -194,6 +204,13 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onSaveAppUpdateConfig = viewModel::updateAppUpdateConfig,
                         onCheckAppUpdate = { url -> viewModel.checkAppUpdateManual(url) },
                         onDownloadAndInstallUpdate = viewModel::downloadAndInstallAppUpdate,
+                        browserHasProxyPassword = state.browserHasProxyPassword,
+                        browserHasGatewayToken = state.browserHasGatewayToken,
+                        browserTesting = state.browserTesting,
+                        browserTestMessage = state.browserTestMessage,
+                        onSaveBrowserProxyConfig = viewModel::saveBrowserProxyConfig,
+                        onTestBrowserProxy = { viewModel.testBrowserProxyConnection() },
+                        onOpenBrowser = { viewModel.navigateTo(AppScreen.BROWSER) },
                         longTermMemories = state.longTermMemories,
                         onMemoryAutoLearnChange = viewModel::updateMemoryAutoLearn,
                         onAddManualMemory = viewModel::addManualMemory,

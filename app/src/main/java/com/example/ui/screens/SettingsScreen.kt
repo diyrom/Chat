@@ -86,6 +86,7 @@ import com.example.tts.TtsToneStyle
 import com.example.tts.TtsUiState
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.ThemeMode
+import com.example.browser.BrowserProxyMode
 import com.example.memory.MemoryCategory
 import com.example.memory.MemoryEntry
 import com.example.ui.components.MemoryVaultSheet
@@ -123,6 +124,7 @@ fun SettingsScreen(
     sttRuntimeStatus: SttRuntimeStatus,
     onSttModeChange: (SttMode) -> Unit,
     onSttLanguageChange: (VoiceLanguageMode) -> Unit,
+    onSttMaxDurationChange: (Int) -> Unit = {},
     onSherpaDownloadConfigChange: (SherpaDownloadSource, String) -> Unit,
     onDownloadOrUpdateSherpa: () -> Unit,
     onCheckSherpaUpdate: () -> Unit,
@@ -132,6 +134,23 @@ fun SettingsScreen(
     onSaveAppUpdateConfig: (url: String, autoCheck: Boolean) -> Unit,
     onCheckAppUpdate: (url: String) -> Unit,
     onDownloadAndInstallUpdate: () -> Unit,
+    browserHasProxyPassword: Boolean = false,
+    browserHasGatewayToken: Boolean = false,
+    browserTesting: Boolean = false,
+    browserTestMessage: String = "",
+    onSaveBrowserProxyConfig: (
+        mode: BrowserProxyMode,
+        proxyHost: String,
+        proxyPortText: String,
+        proxyIsSocks: Boolean,
+        proxyUsername: String,
+        newProxyPassword: String,
+        gatewayUrl: String,
+        newGatewayToken: String,
+        homeUrl: String
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    onTestBrowserProxy: () -> Unit = {},
+    onOpenBrowser: () -> Unit = {},
     longTermMemories: List<MemoryEntry> = emptyList(),
     onMemoryAutoLearnChange: (Boolean) -> Unit = {},
     onAddManualMemory: (content: String, category: MemoryCategory) -> Unit = { _, _ -> },
@@ -641,11 +660,26 @@ fun SettingsScreen(
                     sttRuntimeStatus = sttRuntimeStatus,
                     onSttModeChange = onSttModeChange,
                     onSttLanguageChange = onSttLanguageChange,
+                    onSttMaxDurationChange = onSttMaxDurationChange,
                     onSherpaDownloadConfigChange = onSherpaDownloadConfigChange,
                     onDownloadOrUpdateSherpa = onDownloadOrUpdateSherpa,
                     onCheckSherpaUpdate = onCheckSherpaUpdate,
                     onCancelSherpaDownload = onCancelSherpaDownload,
                     onDeleteSherpaModel = onDeleteSherpaModel
+                )
+            }
+
+            // Built-in Browser & Hong Kong Server Proxy Card
+            item {
+                BrowserProxySettingsCard(
+                    preferences = preferences,
+                    hasProxyPassword = browserHasProxyPassword,
+                    hasGatewayToken = browserHasGatewayToken,
+                    isTesting = browserTesting,
+                    testMessage = browserTestMessage,
+                    onSave = onSaveBrowserProxyConfig,
+                    onTestConnection = onTestBrowserProxy,
+                    onOpenBrowser = onOpenBrowser
                 )
             }
 

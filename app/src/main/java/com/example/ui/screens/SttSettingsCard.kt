@@ -57,6 +57,7 @@ fun SttSettingsCard(
     sttRuntimeStatus: SttRuntimeStatus,
     onSttModeChange: (SttMode) -> Unit,
     onSttLanguageChange: (VoiceLanguageMode) -> Unit,
+    onSttMaxDurationChange: (Int) -> Unit = {},
     onSherpaDownloadConfigChange: (SherpaDownloadSource, String) -> Unit,
     onDownloadOrUpdateSherpa: () -> Unit,
     onCheckSherpaUpdate: () -> Unit,
@@ -142,6 +143,34 @@ fun SttSettingsCard(
                         label = { Text(lang.label) }
                     )
                 }
+            }
+
+            // Max Single Dictation Duration Selector
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "单次最长录音：",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    listOf(60 to "1 分钟 (60秒)", 120 to "2 分钟 (120秒)").forEach { (sec, label) ->
+                        FilterChip(
+                            selected = preferences.sttMaxDurationSeconds == sec,
+                            onClick = { onSttMaxDurationChange(sec) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("stt_max_duration_$sec")
+                        )
+                    }
+                }
+                Text(
+                    text = "接近上限的最后 10 秒会自动发出「滴、滴、滴」倒计时提醒，说完停顿约 5 秒或点停止即可转写。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             if (sttRuntimeStatus.lastResultSource.isNotBlank() || sttRuntimeStatus.lastDiagnostic.isNotBlank()) {

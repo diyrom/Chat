@@ -149,10 +149,13 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Videocam
+import com.example.data.local.AttachmentHelper
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.call.LiveCallMode
@@ -234,12 +237,14 @@ fun ChatScreen(
     }
 
     val latestSttMode by rememberUpdatedState(state.preferences.sttMode)
+    val latestMaxSttDuration by rememberUpdatedState(state.preferences.sttMaxDurationSeconds)
 
     val voiceController = remember(context, sttCoordinator) {
         VoiceInputController(
             context = context,
             sttCoordinator = sttCoordinator,
             sttModeProvider = { latestSttMode },
+            maxDurationSecondsProvider = { latestMaxSttDuration },
             onNotice = onShowToast,
             onFinalResult = { spoken -> appendRecognizedText(spoken) }
         )
@@ -356,6 +361,76 @@ fun ChatScreen(
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri -> uri?.let { onImportAttachment(it, AttachmentType.IMAGE) } }
+
+    var pendingPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingVideoUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val takePhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val uri = pendingPhotoUri
+        pendingPhotoUri = null
+        if (saved && uri != null) {
+            onImportAttachment(uri, AttachmentType.IMAGE)
+        }
+    }
+
+    val recordVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo()
+    ) { saved ->
+        val uri = pendingVideoUri
+        pendingVideoUri = null
+        if (saved && uri != null) {
+            onImportAttachment(uri, AttachmentType.DOCUMENT)
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingCameraAction
+        pendingCameraAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            onShowToast("需要相机权限才能直接拍照或录像")
+        }
+    }
+
+    fun launchWithCameraPermission(action: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) action()
+        else {
+            pendingCameraAction = action
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun launchDirectPhotoCapture() = launchWithCameraPermission {
+        runCatching {
+            val file = AttachmentHelper.createTempCaptureFile(context, isVideo = false)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            pendingPhotoUri = uri
+            takePhotoLauncher.launch(uri)
+        }.onFailure {
+            onShowToast("无法启动相机拍照：${it.message ?: "请检查设备相机"}")
+        }
+    }
+
+    fun launchDirectVideoCapture() = launchWithCameraPermission {
+        runCatching {
+            val file = AttachmentHelper.createTempCaptureFile(context, isVideo = true)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            pendingVideoUri = uri
+            recordVideoLauncher.launch(uri)
+        }.onFailure {
+            onShowToast("无法启动相机录像：${it.message ?: "请检查设备相机"}")
+        }
+    }
 
     val docPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -561,6 +636,16 @@ fun ChatScreen(
                             onNavigate(AppScreen.WORKSPACE)
                         },
                         modifier = Modifier.testTag("drawer_workspace_item")
+                    )
+                    NavigationDrawerItem(
+                        icon = { Icon(Icons.Rounded.Language, contentDescription = null) },
+                        label = { Text("内置浏览器 · 香港代理") },
+                        selected = false,
+                        onClick = {
+                            scope.launch { drawerState.close() }
+                            onNavigate(AppScreen.BROWSER)
+                        },
+                        modifier = Modifier.testTag("drawer_browser_item")
                     )
                     NavigationDrawerItem(
                         icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
@@ -801,6 +886,7 @@ fun ChatScreen(
                     onMicClick = { onMicClick() },
                     onVoiceCallClick = { onLaunchLiveCall(LiveCallMode.VOICE_CALL) },
                     onVideoCallClick = { onLaunchLiveCall(LiveCallMode.VIDEO_CALL) },
+                    onBrowserClick = { onNavigate(AppScreen.BROWSER) },
                     onSendClick = {
                         if (voiceState.isListening) voiceController.stop()
                         val toSend = inputText
@@ -816,6 +902,8 @@ fun ChatScreen(
     if (showAttachSheet) {
         AttachmentPickerSheet(
             onDismiss = { showAttachSheet = false },
+            onTakePhoto = { launchDirectPhotoCapture() },
+            onRecordVideo = { launchDirectVideoCapture() },
             onPickImage = {
                 imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
@@ -1634,6 +1722,8 @@ private fun VoiceListeningBar(
             .padding(horizontal = 12.dp, vertical = 4.dp),
         shape = RoundedCornerShape(14.dp),
         color = when {
+            voiceState.remainingSeconds in 1..10 ->
+                MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.96f)
             voiceState.isListening || voiceState.isProcessing ->
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
             else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
@@ -1661,8 +1751,11 @@ private fun VoiceListeningBar(
                     Icon(
                         imageVector = if (voiceState.isListening) Icons.Rounded.Mic else Icons.Rounded.MicOff,
                         contentDescription = null,
-                        tint = if (voiceState.isListening) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onErrorContainer,
+                        tint = when {
+                            voiceState.remainingSeconds in 1..10 -> MaterialTheme.colorScheme.error
+                            voiceState.isListening -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onErrorContainer
+                        },
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -1670,19 +1763,44 @@ private fun VoiceListeningBar(
                     text = when {
                         voiceState.isProcessing -> voiceState.statusHint.ifBlank { "正在识别语音..." }
                         voiceState.partialText.isNotBlank() -> voiceState.partialText
-                        voiceState.isListening -> "正在聆听（${sttMode.shortLabel} · ${voiceState.languageMode.shortLabel}），请说话..."
+                        voiceState.isListening -> "正在聆听（${sttMode.shortLabel} · ${voiceState.languageMode.shortLabel} · 最长 ${VoiceInputController.formatDuration(voiceState.maxDurationSeconds)}）"
                         else -> voiceState.errorMessage.orEmpty()
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (voiceState.isListening || voiceState.isProcessing) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onErrorContainer
+                    color = when {
+                        voiceState.remainingSeconds in 1..10 -> MaterialTheme.colorScheme.error
+                        voiceState.isListening || voiceState.isProcessing -> MaterialTheme.colorScheme.onPrimaryContainer
+                        else -> MaterialTheme.colorScheme.onErrorContainer
                     },
                     maxLines = if (voiceState.errorMessage != null) 6 else 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                if (voiceState.isListening && voiceState.elapsedSeconds > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (voiceState.remainingSeconds in 1..10) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                        }
+                    ) {
+                        Text(
+                            text = if (voiceState.remainingSeconds in 1..10) {
+                                "滴 ${voiceState.remainingSeconds}s"
+                            } else {
+                                VoiceInputController.formatDuration(voiceState.elapsedSeconds)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (voiceState.remainingSeconds in 1..10) {
+                                MaterialTheme.colorScheme.onError
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
                 if (voiceState.suggestDownloadSherpa) {
                     TextButton(onClick = onOpenSherpaSettings) {
                         Text("下载离线包", fontSize = 12.sp)
@@ -1757,6 +1875,7 @@ private fun ChatComposerBar(
     onMicClick: () -> Unit,
     onVoiceCallClick: () -> Unit,
     onVideoCallClick: () -> Unit,
+    onBrowserClick: () -> Unit = {},
     onSendClick: () -> Unit,
     onStopClick: () -> Unit
 ) {
@@ -1874,6 +1993,15 @@ private fun ChatComposerBar(
                         Icon(Icons.Rounded.Videocam, contentDescription = null, modifier = Modifier.size(15.dp))
                     },
                     modifier = Modifier.testTag("mode_video_call_chip")
+                )
+                FilterChip(
+                    selected = false,
+                    onClick = onBrowserClick,
+                    label = { Text("网页") },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(15.dp))
+                    },
+                    modifier = Modifier.testTag("mode_browser_chip")
                 )
             }
 

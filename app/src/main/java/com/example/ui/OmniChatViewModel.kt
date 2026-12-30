@@ -4,6 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.browser.BrowserProxyMode
+import com.example.browser.WebFetchConfig
+import com.example.browser.WebFetchHelper
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
 import com.example.data.local.AttachmentHelper
@@ -91,7 +94,12 @@ enum class AppScreen {
     PROVIDERS,
     VIDEO_STUDIO,
     WORKSPACE,
+    BROWSER,
     SETTINGS
+    private companion object {
+        const val KEY_BROWSER_PROXY_PASS = "hk_browser_proxy_password"
+        const val KEY_BROWSER_GATEWAY_TOKEN = "hk_browser_gateway_token"
+    }
 }
 
 enum class ComposerMode(val label: String) {
@@ -129,6 +137,10 @@ data class MainUiState(
     val isProbingHealth: Boolean = false,
     val healthProbeProgress: String = "",
     val pendingWeatherRequestId: String? = null,
+    val browserTesting: Boolean = false,
+    val browserTestMessage: String = "",
+    val browserHasProxyPassword: Boolean = false,
+    val browserHasGatewayToken: Boolean = false,
     val toastMessage: String? = null
 ) {
     val isStreaming: Boolean
@@ -250,6 +262,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        refreshBrowserSecretFlags()
         viewModelScope.launch {
             repository.providersFlow.collectLatest { list ->
                 val active = list.firstOrNull { it.isActive } ?: list.firstOrNull()
@@ -2486,6 +2499,99 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { repository.preferencesStore.setSttLanguageMode(mode) }
     }
 
+    fun updateSttMaxDurationSeconds(seconds: Int) {
+        viewModelScope.launch {
+            repository.preferencesStore.setSttMaxDurationSeconds(seconds)
+            showToast("单次最长录音已设为 ${seconds} 秒（最后 10 秒滴声提醒）")
+        }
+    }
+
+    // Built-in Browser & Hong Kong Server Proxy Controls
+    fun buildWebFetchConfig(): WebFetchConfig {
+        val prefs = _uiState.value.preferences
+        return WebFetchConfig(
+            mode = prefs.browserProxyMode,
+            proxyHost = prefs.browserProxyHost,
+            proxyPort = prefs.browserProxyPort,
+            proxyIsSocks = prefs.browserProxyIsSocks,
+            proxyUsername = prefs.browserProxyUsername,
+            proxyPassword = keyVault.getKey(KEY_BROWSER_PROXY_PASS),
+            gatewayUrl = prefs.browserGatewayUrl,
+            gatewayToken = keyVault.getKey(KEY_BROWSER_GATEWAY_TOKEN),
+            homeUrl = prefs.browserHomeUrl
+        )
+    }
+
+    fun refreshBrowserSecretFlags() {
+        _uiState.update {
+            it.copy(
+                browserHasProxyPassword = keyVault.getKey(KEY_BROWSER_PROXY_PASS).isNotBlank(),
+                browserHasGatewayToken = keyVault.getKey(KEY_BROWSER_GATEWAY_TOKEN).isNotBlank()
+            )
+        }
+    }
+
+    fun saveBrowserProxyConfig(
+        mode: BrowserProxyMode,
+        proxyHost: String,
+        proxyPortText: String,
+        proxyIsSocks: Boolean,
+        proxyUsername: String,
+        newProxyPassword: String,
+        gatewayUrl: String,
+        newGatewayToken: String,
+        homeUrl: String
+    ) {
+        val port = proxyPortText.trim().toIntOrNull()?.coerceIn(1, 65535) ?: 8080
+        viewModelScope.launch {
+            if (newProxyPassword.isNotBlank()) {
+                keyVault.saveKey(KEY_BROWSER_PROXY_PASS, newProxyPassword.trim())
+            }
+            if (newGatewayToken.isNotBlank()) {
+                keyVault.saveKey(KEY_BROWSER_GATEWAY_TOKEN, newGatewayToken.trim())
+            }
+            repository.preferencesStore.setBrowserProxyConfig(
+                mode = mode,
+                proxyHost = proxyHost,
+                proxyPort = port,
+                proxyIsSocks = proxyIsSocks,
+                proxyUsername = proxyUsername,
+                gatewayUrl = gatewayUrl,
+                homeUrl = homeUrl
+            )
+            refreshBrowserSecretFlags()
+            showToast("已保存浏览器与香港代理配置")
+        }
+    }
+
+    fun testBrowserProxyConnection(testTargetUrl: String = "https://example.com") {
+        viewModelScope.launch {
+            _uiState.update { it.copy(browserTesting = true, browserTestMessage = "正在测试连通性…") }
+            val cfg = buildWebFetchConfig()
+            val res = WebFetchHelper.fetchPage(testTargetUrl, cfg)
+            val msg = if (res.ok) {
+                "连通成功（${res.viaLabel}）：已读取《${res.title.take(36)}》"
+            } else {
+                res.errorMessage ?: "连通失败"
+            }
+            _uiState.update { it.copy(browserTesting = false, browserTestMessage = msg) }
+            showToast(if (res.ok) "代理通道测试通过" else "测试失败，请查看提示")
+        }
+    }
+
+    fun summarizeWebPageInChat(title: String, url: String, extractedText: String) {
+        val snippet = extractedText.trim().take(10_000)
+        val prompt = buildString {
+            appendLine("请仔细阅读以下网页正文，先用 3 条要点总结核心内容，再给出实用结论或关键数据：")
+            appendLine("标题：$title")
+            appendLine("网址：$url")
+            appendLine("---")
+            append(snippet)
+        }
+        navigateTo(AppScreen.CHAT)
+        sendMessage(prompt)
+    }
+
     fun updateSherpaDownloadConfig(source: SherpaDownloadSource, customUrl: String) {
         viewModelScope.launch { repository.preferencesStore.setSherpaDownloadConfig(source, customUrl) }
     }
@@ -3103,5 +3209,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     companion object {
         private const val TTS_KEY_ID = "tts_custom_api_key"
+        private const val KEY_BROWSER_PROXY_PASS = "hk_browser_proxy_password"
+        private const val KEY_BROWSER_GATEWAY_TOKEN = "hk_browser_gateway_token"
     }
 }
