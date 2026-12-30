@@ -69,9 +69,11 @@ class SherpaOnnxManager(context: Context) {
         val manifest = readManifest()
         val installedVer = manifest?.optString("version").orEmpty()
             .ifBlank { if (ready) SherpaModelCatalog.LATEST_VERSION else "" }
-        val sizeBytes = if (modelRootDir.exists()) {
-            modelRootDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-        } else 0L
+        val sizeBytes = runCatching {
+            if (modelRootDir.exists()) {
+                modelRootDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            } else 0L
+        }.getOrDefault(0L)
         val hasUpdate = ready && installedVer.isNotBlank() && installedVer != SherpaModelCatalog.LATEST_VERSION
 
         _state.update {
@@ -319,15 +321,17 @@ class SherpaOnnxManager(context: Context) {
             return@withContext Result.failure(IllegalArgumentException("录音音频为空"))
         }
         runCatching {
-            val rec = getOrInitRecognizer(languageMode)
-            val stream = rec.createStream()
-            try {
-                stream.acceptWaveform(samples, sampleRate)
-                rec.decode(stream)
-                val raw = rec.getResult(stream).text
-                SttAudioUtils.cleanTranscript(raw)
-            } finally {
-                stream.release()
+            synchronized(recognizerLock) {
+                val rec = getOrInitRecognizer(languageMode)
+                val stream = rec.createStream()
+                try {
+                    stream.acceptWaveform(samples, sampleRate)
+                    rec.decode(stream)
+                    val raw = rec.getResult(stream).text
+                    SttAudioUtils.cleanTranscript(raw)
+                } finally {
+                    runCatching { stream.release() }
+                }
             }
         }
     }

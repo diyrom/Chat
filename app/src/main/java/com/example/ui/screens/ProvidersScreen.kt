@@ -548,7 +548,8 @@ private fun ProviderEditorSheet(
 
     val filteredModels = remember(availableModels, modelSearch) {
         val q = modelSearch.trim().lowercase()
-        if (q.isEmpty()) availableModels else availableModels.filter { it.lowercase().contains(q) }
+        val unique = availableModels.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (q.isEmpty()) unique else unique.filter { it.lowercase().contains(q) }
     }
     val consumeBottomOverscroll = rememberConsumeVerticalOverscrollConnection(consumeUpwardOnly = true)
 

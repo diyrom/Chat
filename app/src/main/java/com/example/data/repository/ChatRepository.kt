@@ -187,6 +187,8 @@ class ChatRepository(
 
     private fun parseModels(json: String): List<String> = runCatching {
         val arr = JSONArray(json)
-        (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+        (0 until arr.length())
+            .mapNotNull { arr.optString(it).trim().takeIf(String::isNotBlank) }
+            .distinct()
     }.getOrDefault(emptyList())
 }

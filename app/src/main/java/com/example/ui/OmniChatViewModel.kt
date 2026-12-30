@@ -192,7 +192,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     private var messagesJob: Job? = null
     private val activeStreamJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
-    private val pollingJobs = mutableMapOf<String, Job>()
+    private val pollingJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private var didAutoRecheckThisSession = false
     private var didAutoCheckAppUpdateThisSession = false
     private var didRestoreLastConversation = false
@@ -200,16 +200,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private var pendingWeatherPrompt: String? = null
     private var pendingWeatherIntent: WeatherIntent? = null
     // Tracks failed provider::model pairs per conversation so Retry always advances to the next model
-    private val failedKeysByConversation = mutableMapOf<String, MutableSet<String>>()
+    private val failedKeysByConversation = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
     // Tracks last successful (providerId, model) per conversation to preserve context stability across follow-up turns
-    private val lastSuccessfulByConversation = mutableMapOf<String, Pair<String, String>>()
+    private val lastSuccessfulByConversation = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
     private var lastWorkingVoiceCallCandidate: Pair<String, String>? = null
     private var lastWorkingVideoCallCandidate: Pair<String, String>? = null
     // Tracks failed provider::model pairs within an active live call session so it never rotates the same dead models
-    private val callSessionFailedKeys = mutableSetOf<String>()
+    private val callSessionFailedKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     // Tracks providers whose API key returned 401 during this session (cleared when provider is edited/saved)
-    private val authFailedProviderIds = mutableSetOf<String>()
-    private val failedVideoProviderIds = mutableSetOf<String>()
+    private val authFailedProviderIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private val failedVideoProviderIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     init {
         observeState()
@@ -958,7 +958,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val failedModelId = AutoModelRouter.extractModelId(message.modelUsed)
             val failedIsProviderWide = AutoModelRouter.isProviderWideError(message.content)
             val shouldAdvanceModel = message.isError || state.preferences.autoRouteEnabled
-            val convFailedKeys = failedKeysByConversation.getOrPut(convId) { mutableSetOf() }
+            val convFailedKeys = failedKeysByConversation.getOrPut(convId) {
+                java.util.concurrent.ConcurrentHashMap.newKeySet()
+            }
 
             val convProviderId = state.conversations.firstOrNull { it.id == convId }?.providerId
             val matchingProviders = readyProviders.filter { p ->
@@ -1222,7 +1224,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val agentHistory = history.toMutableList()
 
             val skippedAuthProviders = mutableSetOf<String>()
-            val convFailedKeys = failedKeysByConversation.getOrPut(conversationId) { mutableSetOf() }
+            val convFailedKeys = failedKeysByConversation.getOrPut(conversationId) {
+                java.util.concurrent.ConcurrentHashMap.newKeySet()
+            }
 
             try {
                 val prefs = repository.preferencesStore.preferencesFlow.first()

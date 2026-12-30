@@ -631,15 +631,25 @@ private fun LiveCameraPreview(
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     var lastFrameSentAt by remember { mutableLongStateOf(0L) }
+    var isDisposed by remember { mutableStateOf(false) }
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     DisposableEffect(Unit) {
-        onDispose { analysisExecutor.shutdown() }
+        onDispose {
+            isDisposed = true
+            runCatching { boundProvider?.unbindAll() }
+            boundProvider = null
+            runCatching { analysisExecutor.shutdownNow() }
+        }
     }
 
     LaunchedEffect(useFrontCamera, lifecycleOwner) {
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
+            if (isDisposed || analysisExecutor.isShutdown) return@addListener
             val provider = runCatching { future.get() }.getOrNull() ?: return@addListener
+            if (isDisposed || analysisExecutor.isShutdown) return@addListener
+            boundProvider = provider
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
@@ -647,38 +657,42 @@ private fun LiveCameraPreview(
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
 
-            analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                try {
-                    val now = System.currentTimeMillis()
-                    if (!isFrozen && (now - lastFrameSentAt) >= 850L) {
-                        lastFrameSentAt = now
-                        val rawBitmap = imageProxy.toBitmap()
-                        val rotation = imageProxy.imageInfo.rotationDegrees
-                        val rotated = if (rotation != 0) {
-                            val m = Matrix().apply { postRotate(rotation.toFloat()) }
-                            Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, m, true)
-                        } else rawBitmap
-                        val maxSide = 960
-                        val ratio = maxOf(rotated.width, rotated.height).toFloat() / maxSide
-                        val scaled = if (ratio > 1f) {
-                            Bitmap.createScaledBitmap(
-                                rotated,
-                                (rotated.width / ratio).toInt().coerceAtLeast(1),
-                                (rotated.height / ratio).toInt().coerceAtLeast(1),
-                                true
-                            )
-                        } else rotated
+            runCatching {
+                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                    try {
+                        val now = System.currentTimeMillis()
+                        if (!isDisposed && !isFrozen && (now - lastFrameSentAt) >= 850L) {
+                            lastFrameSentAt = now
+                            val rawBitmap = imageProxy.toBitmap()
+                            val rotation = imageProxy.imageInfo.rotationDegrees
+                            val rotated = if (rotation != 0) {
+                                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                                Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, m, true)
+                            } else rawBitmap
+                            val maxSide = 960
+                            val ratio = maxOf(rotated.width, rotated.height).toFloat() / maxSide
+                            val scaled = if (ratio > 1f) {
+                                Bitmap.createScaledBitmap(
+                                    rotated,
+                                    (rotated.width / ratio).toInt().coerceAtLeast(1),
+                                    (rotated.height / ratio).toInt().coerceAtLeast(1),
+                                    true
+                                )
+                            } else rotated
 
-                        val baos = ByteArrayOutputStream()
-                        scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-                        onFrameJpeg(baos.toByteArray())
-                        if (scaled !== rotated) scaled.recycle()
-                        if (rotated !== rawBitmap) rotated.recycle()
-                        rawBitmap.recycle()
+                            val baos = ByteArrayOutputStream()
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                            if (!isDisposed) {
+                                onFrameJpeg(baos.toByteArray())
+                            }
+                            if (scaled !== rotated) scaled.recycle()
+                            if (rotated !== rawBitmap) rotated.recycle()
+                            rawBitmap.recycle()
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        runCatching { imageProxy.close() }
                     }
-                } catch (_: Exception) {
-                } finally {
-                    imageProxy.close()
                 }
             }
 
@@ -689,7 +703,9 @@ private fun LiveCameraPreview(
             }
             runCatching {
                 provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                if (!isDisposed) {
+                    provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+                }
             }
         }, ContextCompat.getMainExecutor(context))
     }

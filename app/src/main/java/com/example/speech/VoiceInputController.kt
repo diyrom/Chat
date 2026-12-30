@@ -201,6 +201,8 @@ class VoiceInputController(
                         }
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     _state.update {
@@ -211,6 +213,16 @@ class VoiceInputController(
                             errorMessage = e.message ?: "录音中断"
                         )
                     }
+                }
+            } finally {
+                runCatching {
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop()
+                    }
+                }
+                runCatching { recorder.release() }
+                if (audioRecord === recorder) {
+                    audioRecord = null
                 }
             }
         }
@@ -325,17 +337,22 @@ class VoiceInputController(
 
     private fun stopRecorderOnly() {
         _state.update { it.copy(isListening = false, rmsDb = 0f) }
-        captureJob?.cancel()
+        val activeJob = captureJob
         captureJob = null
-        runCatching {
-            audioRecord?.let { rec ->
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
+        activeJob?.cancel()
+        // If captureJob was never started (or already completed), clean up any lingering AudioRecord safely.
+        if (activeJob == null || !activeJob.isActive) {
+            val rec = audioRecord
+            audioRecord = null
+            if (rec != null) {
+                runCatching {
+                    if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        rec.stop()
+                    }
                 }
-                rec.release()
+                runCatching { rec.release() }
             }
         }
-        audioRecord = null
     }
 
     private fun startSystemRecognizer(mode: VoiceLanguageMode) {
