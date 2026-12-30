@@ -95,4 +95,27 @@ class WebSearchHelperTest {
         assertTrue(formatted.contains("香港天文台"))
         assertTrue(formatted.contains("https://www.hko.gov.hk"))
     }
+
+    @Test
+    fun extractsUrlsAndBuildsCapabilitySummary() {
+        assertEquals(
+            "https://example.com/a?b=1",
+            WebSearchHelper.extractFirstSafeHttpUrl("帮我看看这个链接 https://example.com/a?b=1 讲了什么")
+        )
+        assertNull(WebSearchHelper.extractFirstSafeHttpUrl("打开 javascript:alert(1)"))
+        assertFalse(WebSearchHelper.shouldAutoSearch("你现在有没有外网权限了，可以实时访问外网？", hasAttachments = false))
+
+        val gwCfg = com.example.browser.WebFetchConfig(
+            mode = com.example.browser.BrowserProxyMode.REMOTE_GATEWAY,
+            gatewayUrl = "https://hk.example.com/fetch"
+        )
+        val report = WebSearchHelper.buildCapabilityStatusReport(autoWebSearchEnabled = true, config = gwCfg)
+        assertTrue(report.contains("已内置可用"))
+        assertTrue(report.contains("已开启"))
+        assertTrue(report.contains("香港服务器网页网关（已配置）"))
+
+        val sysCtx = WebSearchHelper.buildRuntimeCapabilitySystemContext(autoWebSearchEnabled = true, config = gwCfg)
+        assertTrue(sysCtx.contains("OmniChat 运行时能力状态"))
+        assertTrue(sysCtx.contains("切勿声称没有联网"))
+    }
 }

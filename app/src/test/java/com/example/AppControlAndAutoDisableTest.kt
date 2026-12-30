@@ -261,6 +261,51 @@ class AppControlAndAutoDisableTest {
     }
 
     @Test
+    fun parsesBrowserAndWebCapabilityCommands() {
+        assertEquals(
+            AppCommand.OpenBrowser(null),
+            AppControlAgent.detectCommand("打开App内置的浏览器")
+        )
+        assertEquals(
+            AppCommand.OpenBrowser("https://github.com"),
+            AppControlAgent.detectCommand("用内置浏览器访问 github.com")
+        )
+        assertEquals(
+            AppCommand.OpenBrowser("https://example.com/news"),
+            AppControlAgent.detectCommand("打开 https://example.com/news")
+        )
+        assertEquals(
+            AppCommand.OpenBrowser(null),
+            AppControlAgent.detectCommand("打开内置浏览器访问网站")
+        )
+        // Dangerous schemes must never be extracted as browser URLs
+        assertNull(AppControlAgent.extractSafeUrlOrDomain("javascript:alert(1)"))
+        assertNull(AppControlAgent.extractSafeUrlOrDomain("file:///etc/passwd"))
+        // Auto web search toggle
+        assertEquals(
+            AppCommand.SetAutoWebSearch(true),
+            AppControlAgent.detectCommand("开启聊天自动联网搜索")
+        )
+        assertEquals(
+            AppCommand.SetAutoWebSearch(false),
+            AppControlAgent.detectCommand("关闭自动联网搜索")
+        )
+        // Real-time capability status questions
+        assertEquals(
+            AppCommand.QueryWebCapabilityStatus,
+            AppControlAgent.detectCommand("你现在有没有外网权限了，可以实时访问外网？")
+        )
+        assertEquals(
+            AppCommand.QueryWebCapabilityStatus,
+            AppControlAgent.detectCommand("这个App有没有内置浏览器？")
+        )
+        // Normal search tasks and complaints must NOT be intercepted as capability reports or forced opens
+        assertNull(AppControlAgent.detectCommand("联网搜索最新AI新闻"))
+        assertNull(AppControlAgent.detectCommand("帮我查一下今天黄金价格"))
+        assertNull(AppControlAgent.detectCommand("我让你打开App内置的浏览器，你怎么说没权限"))
+    }
+
+    @Test
     fun rateLimit429NeverTriggersProviderWideBillingLockout() {
         assertFalse(AutoModelRouter.isBillingError("请求过于频繁或配额已满 (429)：You exceeded your current quota"))
         assertFalse(AutoModelRouter.isProviderWideError("请求过于频繁或配额已满 (429)：You exceeded your current quota"))

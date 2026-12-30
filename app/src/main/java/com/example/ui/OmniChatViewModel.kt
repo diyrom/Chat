@@ -139,6 +139,7 @@ data class MainUiState(
     val browserTestMessage: String = "",
     val browserHasProxyPassword: Boolean = false,
     val browserHasGatewayToken: Boolean = false,
+    val browserInitialUrl: String? = null,
     val toastMessage: String? = null
 ) {
     val isStreaming: Boolean
@@ -306,7 +307,24 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun navigateTo(screen: AppScreen) {
-        _uiState.update { it.copy(currentScreen = screen) }
+        _uiState.update {
+            it.copy(
+                currentScreen = screen,
+                browserInitialUrl = if (screen == AppScreen.BROWSER) null else it.browserInitialUrl
+            )
+        }
+    }
+
+    fun openInAppBrowser(url: String? = null) {
+        val safeUrl = url?.trim()?.takeIf { it.isNotBlank() }?.let {
+            WebFetchHelper.normalizeInputToUrl(it)
+        }
+        _uiState.update {
+            it.copy(
+                browserInitialUrl = safeUrl,
+                currentScreen = AppScreen.BROWSER
+            )
+        }
     }
 
     fun setComposerMode(mode: ComposerMode) {
@@ -1312,19 +1330,43 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
             try {
                 val prefs = repository.preferencesStore.preferencesFlow.first()
+                val fetchCfg = buildWebFetchConfig()
                 val latestUserMsg = history.lastOrNull { it.role == "user" }
                 val latestPromptForSearch = latestUserMsg?.content.orEmpty()
                 val latestHasAttachments = latestUserMsg?.let {
                     ChatAttachment.listFromJson(it.attachmentsJson).isNotEmpty()
                 } ?: false
-                if (prefs.autoWebSearchEnabled &&
+                val directPageUrl = if (!latestHasAttachments) {
+                    WebSearchHelper.extractFirstSafeHttpUrl(latestPromptForSearch)
+                } else null
+                if (directPageUrl != null && prefs.autoWebSearchEnabled) {
+                    patchActiveStream(conversationId, text = "正在读取网页正文…", reasoning = "")
+                    val pageRes = WebFetchHelper.fetchPage(directPageUrl, fetchCfg)
+                    if (pageRes.ok && pageRes.readableText.isNotBlank()) {
+                        val pageTitle = pageRes.title.ifBlank { directPageUrl }
+                        webSearchContext = buildString {
+                            appendLine("[网页正文读取 - 标题：「$pageTitle」· 链接：${pageRes.finalUrl} · 通道：${pageRes.viaLabel}]")
+                            appendLine("请直接基于以下真实抓取的网页正文作答，切勿声称无法访问网页。")
+                            append(pageRes.readableText.take(4000))
+                        }.trim()
+                        webSearchTraceLine = "已自动读取网页「$pageTitle」（${pageRes.viaLabel}）"
+                    } else {
+                        val reason = pageRes.errorMessage ?: "未能提取正文"
+                        webSearchContext = "[网页正文读取失败] 已尝试读取 $directPageUrl（通道：${pageRes.viaLabel}），失败原因：$reason。请如实告知用户原因，并建议可在内置浏览器中打开该链接或配置香港服务器网关。"
+                        webSearchTraceLine = "尝试读取网页失败（${pageRes.viaLabel}）：$reason"
+                    }
+                } else if (prefs.autoWebSearchEnabled &&
                     WebSearchHelper.shouldAutoSearch(latestPromptForSearch, latestHasAttachments)
                 ) {
                     patchActiveStream(conversationId, text = "正在联网检索相关资料…", reasoning = "")
-                    val searchRes = WebSearchHelper.search(latestPromptForSearch, buildWebFetchConfig())
+                    val searchRes = WebSearchHelper.search(latestPromptForSearch, fetchCfg)
                     if (searchRes.ok && searchRes.hits.isNotEmpty()) {
                         webSearchContext = WebSearchHelper.formatForSystemPrompt(searchRes)
                         webSearchTraceLine = "已自动联网检索「${searchRes.query}」· ${searchRes.hits.size} 条结果（${searchRes.viaLabel}）"
+                    } else {
+                        val reason = searchRes.errorMessage ?: "当前网络通道未返回结果"
+                        webSearchContext = "[联网检索未返回结果] 已尝试检索「${searchRes.query}」（通道：${searchRes.viaLabel}），原因：$reason。请如实告诉用户本次检索失败的原因，并建议在「偏好设置 → 内置浏览器与香港服务器代理」配置或测试香港网关，切勿声称 App 没有联网功能。"
+                        webSearchTraceLine = "已尝试联网检索「${searchRes.query}」，但未拿到结果（${searchRes.viaLabel}）"
                     }
                 }
                 for ((index, candidate) in candidates.withIndex()) {
@@ -1401,6 +1443,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                             append(inv)
                                         }
                                     }
+                                    if (isNotEmpty()) append("\n\n")
+                                    append(
+                                        WebSearchHelper.buildRuntimeCapabilitySystemContext(
+                                            autoWebSearchEnabled = prefs.autoWebSearchEnabled,
+                                            config = fetchCfg
+                                        )
+                                    )
                                     if (webSearchContext.isNotBlank()) {
                                         if (isNotEmpty()) append("\n\n")
                                         append(webSearchContext)
@@ -2363,6 +2412,29 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 updateRecheckHours(command.hours)
                 val label = RecheckInterval.fromHours(command.hours).label
                 "已将小黑屋自动复检周期设为「$label」（手动禁用的模型不会自动复检）。"
+            }
+            is AppCommand.OpenBrowser -> {
+                openInAppBrowser(command.url)
+                val targetLabel = command.url?.let { WebFetchHelper.normalizeInputToUrl(it) }
+                if (targetLabel != null) {
+                    "已为你打开 **App 内置浏览器** 并前往：`$targetLabel`\n\n如需让 AI 总结该网页，点击浏览器里的「让 AI 总结此页」即可。"
+                } else {
+                    "已为你打开 **App 内置浏览器**。你可以直接输入网址，或点「让 AI 总结此页」把网页正文发回聊天里分析。"
+                }
+            }
+            is AppCommand.SetAutoWebSearch -> {
+                updateAutoWebSearchEnabled(command.enabled)
+                if (command.enabled) {
+                    "已为你**开启**「聊天自动联网搜索」。现在遇到最新消息、价格、查一下或网页链接时会自动检索（当前通道：${WebSearchHelper.formatWebChannelSummary(buildWebFetchConfig())}）。"
+                } else {
+                    "已为你**关闭**「聊天自动联网搜索」。需要时可随时再说「开启自动联网搜索」。"
+                }
+            }
+            is AppCommand.QueryWebCapabilityStatus -> {
+                WebSearchHelper.buildCapabilityStatusReport(
+                    autoWebSearchEnabled = state.preferences.autoWebSearchEnabled,
+                    config = buildWebFetchConfig()
+                )
             }
         }
     }

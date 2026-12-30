@@ -159,6 +159,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
 
                     AppScreen.BROWSER -> InAppBrowserScreen(
                         fetchConfig = viewModel.buildWebFetchConfig(),
+                        initialUrl = state.browserInitialUrl,
                         onBack = { viewModel.navigateTo(AppScreen.CHAT) },
                         onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                         onSummarizePageInChat = viewModel::summarizeWebPageInChat,

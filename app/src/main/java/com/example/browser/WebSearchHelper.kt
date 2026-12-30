@@ -45,10 +45,67 @@ object WebSearchHelper {
         "2025", "2026", "2027", "新闻", "热点", "动态", "消息",
         "价格", "多少钱", "售价", "汇率", "股价", "行情",
         "发布", "更新日志", "最新版本", "官网", "官方地址", "下载地址",
-        "什么时候出", "出了吗", "停服", "封号"
+        "什么时候出", "出了吗", "停服", "封号", "实时"
     )
 
     private val GREETINGS = setOf("你好", "您好", "嗨", "哈喽", "在吗", "谢谢", "好的", "可以", "嗯", "哦", "hi", "hello", "ok")
+    private val HTTP_URL_REGEX = Regex("""https?://[^\s<>"'，。！？；、）)]+""", RegexOption.IGNORE_CASE)
+
+    fun extractFirstSafeHttpUrl(text: String): String? {
+        val candidate = HTTP_URL_REGEX.find(text)?.value?.trimEnd('.', ',', ';', ':', ')', ']', '}') ?: return null
+        return candidate.takeIf { WebFetchHelper.isSafeHttpUrl(it) }
+    }
+
+    fun formatWebChannelSummary(config: WebFetchConfig): String = when (config.mode) {
+        BrowserProxyMode.DIRECT -> "直连网络（使用手机当前网络或系统 VPN）"
+        BrowserProxyMode.HTTP_PROXY -> {
+            val host = config.proxyHost.trim()
+            val proto = if (config.proxyIsSocks) "SOCKS5" else "HTTP"
+            if (host.isNotBlank()) "$proto 代理（$host:${config.proxyPort}）"
+            else "$proto 代理（尚未填写服务器地址）"
+        }
+        BrowserProxyMode.REMOTE_GATEWAY -> {
+            val gw = config.gatewayUrl.trim()
+            if (WebFetchHelper.isSafeHttpUrl(gw)) "香港服务器网页网关（已配置）"
+            else "香港服务器网页网关（尚未填写有效 HTTPS 地址）"
+        }
+    }
+
+    fun buildCapabilityStatusReport(autoWebSearchEnabled: Boolean, config: WebFetchConfig): String {
+        val channel = formatWebChannelSummary(config)
+        val searchState = if (autoWebSearchEnabled) "**已开启**" else "**已关闭**"
+        val setupTip = when {
+            config.mode == BrowserProxyMode.DIRECT ->
+                "\n• 如需通过你的香港服务器访问外网，可前往「偏好设置 → 内置浏览器与香港服务器代理」填写香港网关或代理。"
+            config.mode == BrowserProxyMode.REMOTE_GATEWAY && !WebFetchHelper.isSafeHttpUrl(config.gatewayUrl) ->
+                "\n• 当前选择了「香港服务器网页网关」但还没填有效地址，请前往「偏好设置 → 内置浏览器与香港服务器代理」补全后点「测试连通性」。"
+            config.mode == BrowserProxyMode.HTTP_PROXY && config.proxyHost.isBlank() ->
+                "\n• 当前选择了「HTTP / SOCKS 代理」但还没填服务器地址，请前往「偏好设置 → 内置浏览器与香港服务器代理」补全。"
+            else -> ""
+        }
+        return buildString {
+            appendLine("有的，当前 **OmniChat** 已真实集成以下能力：")
+            appendLine()
+            appendLine("• **内置浏览器**：**已内置可用**（支持网页浏览、香港节点正文读取、一键让 AI 总结当前页面）。直接对我说「打开内置浏览器」或「用内置浏览器访问 github.com」就会立即打开。")
+            appendLine("• **聊天自动联网搜索**：$searchState（遇到最新消息、价格、查一下、或粘贴网页链接时自动触发；也可直接说「开启/关闭聊天自动联网搜索」）。")
+            appendLine("• **当前网络通道**：$channel")
+            if (setupTip.isNotBlank()) appendLine(setupTip.trimStart('\n'))
+            appendLine()
+            append("说明：云端大模型本身没有直连手机界面的能力，打开浏览器、自动联网搜索和读取网页都是由 App 本机代劳并把实时结果交给模型总结的。")
+        }.trim()
+    }
+
+    fun buildRuntimeCapabilitySystemContext(autoWebSearchEnabled: Boolean, config: WebFetchConfig): String {
+        val channel = formatWebChannelSummary(config)
+        val searchState = if (autoWebSearchEnabled) "已开启" else "已关闭"
+        return buildString {
+            appendLine("[OmniChat 运行时能力状态]")
+            appendLine("- App 已内置浏览器（支持直接打开网页、香港节点读取正文并总结）。")
+            appendLine("- 聊天自动联网搜索：当前${searchState}；网络通道：${channel}。")
+            appendLine("- 若下文附带 [联网检索结果] 或 [网页正文读取]，请直接基于真实内容作答并简短注明来源，切勿声称没有联网或没有外网权限。")
+            append("- 若用户想打开内置浏览器或访问某网站，请直接提示他说「打开内置浏览器」或「访问 域名/网址」，切勿否认 App 已具备此功能；若本轮未触发搜索或检索失败，请如实说明开关与通道状态。")
+        }.trim()
+    }
 
     fun shouldAutoSearch(prompt: String, hasAttachments: Boolean): Boolean {
         if (hasAttachments) return false
@@ -59,6 +116,10 @@ object WebSearchHelper {
         if (bare in GREETINGS) return false
         // Skip code-pasting prompts
         if (trimmed.contains("```") || trimmed.contains("<?php") || trimmed.contains("fun ") || trimmed.contains("def ")) {
+            return false
+        }
+        // Skip meta-questions about OmniChat's own permissions/capabilities
+        if (lower.contains("权限") && (lower.contains("外网") || lower.contains("联网") || lower.contains("浏览器"))) {
             return false
         }
         if (EXPLICIT_SEARCH_CUES.any { lower.contains(it) }) return true
