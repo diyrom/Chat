@@ -397,13 +397,13 @@ fun LiveCallOverlay(
                                     Surface(
                                         onClick = onForceFinishSpeaking,
                                         shape = RoundedCornerShape(999.dp),
-                                        color = Color(0xFF1F6F5B),
+                                        color = Color.White.copy(alpha = 0.16f),
                                         modifier = Modifier.testTag("call_finish_speaking_button")
                                     ) {
                                         Text(
-                                            text = "说完发送",
+                                            text = "提前发送",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White,
+                                            color = Color.White.copy(alpha = 0.9f),
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                         )
                                     }

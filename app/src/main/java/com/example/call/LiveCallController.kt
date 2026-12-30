@@ -73,26 +73,79 @@ data class LiveCallUiState(
 /**
  * Pure-Kotlin adaptive energy VAD gate for phone mics with varying hardware gain
  * (especially during simultaneous CameraX preview in video calls).
+ *
+ * Tracks three signals so real-world room noise / fan / mic hiss above -43 dBFS
+ * never keeps the pause timer stuck forever:
+ * 1. [noiseFloor]: ambient baseline tracked when idle (up to 7.0f, not capped at 3.0f)
+ * 2. [utteranceFloor]: quietest rolling baseline observed during the active utterance
+ * 3. [smoothedPeak]: EMA-smoothed speech loudness (ignores single 100ms clicks/pops)
  */
 class AdaptiveVadGate {
     var noiseFloor: Float = 0.8f
         private set
+    private var utteranceFloor: Float = 0.8f
+    private var smoothedPeak: Float = 0f
+    private var hasUtteranceBaseline: Boolean = false
 
-    fun startThreshold(): Float = (noiseFloor + 1.35f).coerceIn(2.0f, 3.8f)
+    fun startThreshold(): Float = (noiseFloor + 1.5f).coerceIn(2.2f, 8.5f)
 
-    fun keepThreshold(): Float = (noiseFloor + 0.75f).coerceIn(1.5f, 3.0f)
+    fun keepThreshold(): Float {
+        val ambientBased = noiseFloor + 1.25f
+        val utteranceBased = if (hasUtteranceBaseline) utteranceFloor + 1.15f else ambientBased
+        val peakBased = if (smoothedPeak > 0f) smoothedPeak - 3.2f else 0f
+        return maxOf(ambientBased, utteranceBased, peakBased).coerceIn(1.7f, 9.5f)
+    }
 
     fun reset() {
         noiseFloor = 0.8f
+        resetUtterance()
+    }
+
+    fun beginUtterance(initialRms: Float) {
+        utteranceFloor = noiseFloor
+        smoothedPeak = initialRms.coerceIn(0f, 14f)
+        hasUtteranceBaseline = false
+    }
+
+    fun resetUtterance() {
+        utteranceFloor = noiseFloor
+        smoothedPeak = 0f
+        hasUtteranceBaseline = false
     }
 
     fun updateAmbient(rmsDb: Float) {
-        val clamped = rmsDb.coerceIn(0f, 5.5f)
-        // Track downward quickly and upward very slowly so loud speech doesn't raise the floor
+        val clamped = rmsDb.coerceIn(0f, 7.0f)
+        // Track downward quickly and upward smoothly so steady room noise / mic hiss adapts cleanly
         noiseFloor = if (clamped < noiseFloor) {
             noiseFloor * 0.72f + clamped * 0.28f
         } else {
-            noiseFloor * 0.94f + clamped * 0.06f
+            noiseFloor * 0.90f + clamped * 0.10f
+        }
+    }
+
+    fun updateDuringSpeech(rmsDb: Float) {
+        val clamped = rmsDb.coerceIn(0f, 14f)
+        // Smooth peak upward so single 100ms coughs/clicks don't blow up the threshold
+        if (clamped > smoothedPeak) {
+            smoothedPeak = smoothedPeak * 0.60f + clamped * 0.40f
+        } else {
+            smoothedPeak = maxOf(noiseFloor + 1.4f, smoothedPeak * 0.992f)
+        }
+        // Track quietest rolling floor during the utterance to adapt even if noise jumps mid-sentence
+        if (!hasUtteranceBaseline) {
+            utteranceFloor = minOf(utteranceFloor, clamped).coerceAtLeast(0f)
+            if (clamped < smoothedPeak - 1.5f) {
+                utteranceFloor = clamped.coerceIn(0f, 7.5f)
+                hasUtteranceBaseline = true
+            }
+        } else {
+            utteranceFloor = if (clamped < utteranceFloor) {
+                utteranceFloor * 0.70f + clamped * 0.30f
+            } else {
+                // Allow slow upward drift if room noise genuinely rises while keeping speech above floor
+                val target = clamped.coerceAtMost(smoothedPeak - 1.6f).coerceAtLeast(utteranceFloor)
+                utteranceFloor * 0.94f + target * 0.06f
+            }
         }
     }
 
@@ -454,6 +507,8 @@ class LiveCallController(
                 var speechStartAt = 0L
                 var lastVoiceAt = 0L
                 var voicedChunks = 0
+                var resumeStreak = 0
+                var lastDisplayedCountdownSec = -1
                 var consecutiveBadReads = 0
                 var consecutiveAllZeros = 0
                 var needsSourceFallback = false
@@ -534,13 +589,16 @@ class LiveCallController(
                                 speechStartAt = now
                                 lastVoiceAt = now
                                 voicedChunks = 1
+                                resumeStreak = 0
+                                lastDisplayedCountdownSec = -1
+                                vadGate.beginUtterance(rms)
                                 speechChunks.clear()
                                 speechChunks.addAll(preRoll)
                                 preRoll.clear()
                                 _state.update {
                                     it.copy(
                                         isSpeechDetected = true,
-                                        statusDetail = "听到你的声音了，停顿约 3.8 秒自动发送…"
+                                        statusDetail = "正在听你说…"
                                     )
                                 }
                             } else if (forceFlushRequested.getAndSet(false)) {
@@ -548,14 +606,46 @@ class LiveCallController(
                             }
                         } else {
                             speechChunks.add(chunk)
-                            if (vadGate.isSpeechContinue(rms)) {
-                                lastVoiceAt = now
-                                voicedChunks++
+                            vadGate.updateDuringSpeech(rms)
+                            val chunkIsSpeech = vadGate.isSpeechContinue(rms)
+                            if (chunkIsSpeech) {
+                                // Require 2 consecutive voiced chunks (200ms) to cancel an active pause countdown
+                                // so a single cough/desk-tap/click never resets the 3.5s auto-send timer.
+                                val silenceSoFar = now - lastVoiceAt
+                                if (silenceSoFar < 300L) {
+                                    lastVoiceAt = now
+                                    voicedChunks++
+                                    resumeStreak = 0
+                                } else {
+                                    resumeStreak++
+                                    if (resumeStreak >= 2) {
+                                        lastVoiceAt = now
+                                        voicedChunks += resumeStreak
+                                        resumeStreak = 0
+                                        if (lastDisplayedCountdownSec != -1) {
+                                            lastDisplayedCountdownSec = -1
+                                            _state.update { it.copy(statusDetail = "正在听你说…") }
+                                        }
+                                    }
+                                }
+                            } else {
+                                resumeStreak = 0
                             }
                             val silenceMs = now - lastVoiceAt
                             val durMs = now - speechStartAt
+                            if (silenceMs >= 500L) {
+                                val remainSec = ((AUTO_SEND_SILENCE_MS - silenceMs + 999L) / 1000L)
+                                    .toInt()
+                                    .coerceIn(1, 3)
+                                if (remainSec != lastDisplayedCountdownSec) {
+                                    lastDisplayedCountdownSec = remainSec
+                                    _state.update {
+                                        it.copy(statusDetail = "停顿中 · 约 $remainSec 秒后自动发送…")
+                                    }
+                                }
+                            }
                             val manualFlush = forceFlushRequested.getAndSet(false)
-                            if (manualFlush || (silenceMs >= 3800L && durMs >= 450L) || durMs >= 35_000L) {
+                            if (manualFlush || (silenceMs >= AUTO_SEND_SILENCE_MS && durMs >= 450L) || durMs >= 35_000L) {
                                 val totalVoicedMs = voicedChunks * 100L
                                 val hasEnoughSpeech = if (manualFlush) {
                                     speechChunks.size >= 3
@@ -567,6 +657,9 @@ class LiveCallController(
                                 inSpeech = false
                                 userCurrentlySpeaking = false
                                 voicedChunks = 0
+                                resumeStreak = 0
+                                lastDisplayedCountdownSec = -1
+                                vadGate.resetUtterance()
                                 _state.update { it.copy(isSpeechDetected = false) }
                                 if (hasEnoughSpeech && captured.isNotEmpty()) {
                                     withContext(Dispatchers.Main) {
@@ -797,6 +890,8 @@ class LiveCallController(
     }
 
     companion object {
+        const val AUTO_SEND_SILENCE_MS = 3500L
+
         private val NOISE_FILLER_TOKENS = setOf(
             "啊", "是", "嘘", "嗯", "哦", "呃", "哎", "诶", "哈", "额",
             "呼", "哼", "呀", "啦", "吧", "呢", "吗", "噢", "喔", "唉",
