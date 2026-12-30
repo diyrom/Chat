@@ -151,6 +151,8 @@ fun SettingsScreen(
     ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     onTestBrowserProxy: () -> Unit = {},
     onOpenBrowser: () -> Unit = {},
+    onAutoWebSearchChange: (Boolean) -> Unit = {},
+    onSaveCustomHotwords: (String) -> Unit = {},
     longTermMemories: List<MemoryEntry> = emptyList(),
     onMemoryAutoLearnChange: (Boolean) -> Unit = {},
     onAddManualMemory: (content: String, category: MemoryCategory) -> Unit = { _, _ -> },
@@ -665,7 +667,8 @@ fun SettingsScreen(
                     onDownloadOrUpdateSherpa = onDownloadOrUpdateSherpa,
                     onCheckSherpaUpdate = onCheckSherpaUpdate,
                     onCancelSherpaDownload = onCancelSherpaDownload,
-                    onDeleteSherpaModel = onDeleteSherpaModel
+                    onDeleteSherpaModel = onDeleteSherpaModel,
+                    onSaveCustomHotwords = onSaveCustomHotwords
                 )
             }
 
@@ -679,7 +682,8 @@ fun SettingsScreen(
                     testMessage = browserTestMessage,
                     onSave = onSaveBrowserProxyConfig,
                     onTestConnection = onTestBrowserProxy,
-                    onOpenBrowser = onOpenBrowser
+                    onOpenBrowser = onOpenBrowser,
+                    onAutoWebSearchChange = onAutoWebSearchChange
                 )
             }
 

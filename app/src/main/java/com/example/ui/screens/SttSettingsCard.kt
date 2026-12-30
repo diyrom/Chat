@@ -62,10 +62,14 @@ fun SttSettingsCard(
     onDownloadOrUpdateSherpa: () -> Unit,
     onCheckSherpaUpdate: () -> Unit,
     onCancelSherpaDownload: () -> Unit,
-    onDeleteSherpaModel: () -> Unit
+    onDeleteSherpaModel: () -> Unit,
+    onSaveCustomHotwords: (String) -> Unit = {}
 ) {
     var customUrlInput by remember(preferences.sherpaCustomUrl) {
         mutableStateOf(preferences.sherpaCustomUrl)
+    }
+    var customHotwordsInput by remember(preferences.customSttHotwords) {
+        mutableStateOf(preferences.customSttHotwords)
     }
 
     Surface(
@@ -171,6 +175,45 @@ fun SttSettingsCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+
+            // Custom Voice Hotwords Dictionary
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "自定义语音热词表（纠偏英文与专有名词）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = customHotwordsInput,
+                    onValueChange = { customHotwordsInput = it },
+                    label = { Text("每行一个词或「标准词=常见误听词」") },
+                    placeholder = { Text("Gemini=杰米,杰米奶\nICE=艾丝,爱丝\nTailscale") },
+                    minLines = 2,
+                    maxLines = 5,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("custom_hotwords_input")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "实时生效，支持中英文别名（逗号分隔），最多 120 条。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = { onSaveCustomHotwords(customHotwordsInput) },
+                        modifier = Modifier.testTag("save_custom_hotwords_button")
+                    ) {
+                        Text("保存热词")
+                    }
+                }
             }
 
             if (sttRuntimeStatus.lastResultSource.isNotBlank() || sttRuntimeStatus.lastDiagnostic.isNotBlank()) {

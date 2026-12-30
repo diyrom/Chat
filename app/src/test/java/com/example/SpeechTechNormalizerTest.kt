@@ -66,4 +66,24 @@ class SpeechTechNormalizerTest {
         // Real English words that look similar must stay untouched
         assertEquals("germany", SpeechTechNormalizer.normalize("germany"))
     }
+
+    @Test
+    fun supportsCustomHotwordsAndAliases() {
+        try {
+            SpeechTechNormalizer.setCustomHotwords(
+                """
+                # comment line
+                Tailscale=泰尔斯克,太尔斯克
+                MyBrand=my brand
+                OmniChat
+                """.trimIndent()
+            )
+            assertEquals("Tailscale", SpeechTechNormalizer.normalize("泰尔斯克"))
+            assertEquals("连接Tailscale失败", SpeechTechNormalizer.normalize("连接泰尔斯克失败"))
+            assertEquals("MyBrand is fast", SpeechTechNormalizer.normalize("my brand is fast"))
+            assertEquals("使用 OmniChat 聊天", SpeechTechNormalizer.normalize("使用 omnichat 聊天"))
+        } finally {
+            SpeechTechNormalizer.setCustomHotwords("")
+        }
+    }
 }

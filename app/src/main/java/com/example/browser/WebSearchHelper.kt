@@ -1,0 +1,314 @@
+package com.example.browser
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class WebSearchHit(
+    val title: String,
+    val url: String,
+    val snippet: String
+)
+
+data class WebSearchResponse(
+    val ok: Boolean,
+    val query: String,
+    val hits: List<WebSearchHit>,
+    val viaLabel: String,
+    val errorMessage: String? = null
+)
+
+/**
+ * Automatic chat web search powered by the user's Hong Kong server gateway/proxy
+ * when configured, with Bing/DuckDuckGo HTML fallback.
+ *
+ * If the user only deployed a single `/fetch?url=...` endpoint on their Hong Kong
+ * server, this helper automatically searches DuckDuckGo HTML through that gateway,
+ * so one minimal endpoint powers both the built-in browser and live chat search!
+ */
+object WebSearchHelper {
+
+    private val EXPLICIT_SEARCH_CUES = listOf(
+        "联网搜索", "联网查", "上网查", "搜一下", "搜索一下", "查一下", "帮我查", "帮我搜",
+        "查查", "搜搜", "百度一下", "谷歌一下", "web search", "search online", "look up"
+    )
+
+    private val FRESH_INFO_CUES = listOf(
+        "最新", "今天", "昨天", "前天", "最近", "本周", "这周", "本月", "今年",
+        "2025", "2026", "2027", "新闻", "热点", "动态", "消息",
+        "价格", "多少钱", "售价", "汇率", "股价", "行情",
+        "发布", "更新日志", "最新版本", "官网", "官方地址", "下载地址",
+        "什么时候出", "出了吗", "停服", "封号"
+    )
+
+    private val GREETINGS = setOf("你好", "您好", "嗨", "哈喽", "在吗", "谢谢", "好的", "可以", "嗯", "哦", "hi", "hello", "ok")
+
+    fun shouldAutoSearch(prompt: String, hasAttachments: Boolean): Boolean {
+        if (hasAttachments) return false
+        val trimmed = prompt.trim()
+        if (trimmed.length < 4 || trimmed.length > 260) return false
+        val lower = trimmed.lowercase()
+        val bare = lower.replace(Regex("""[\s\p{P}]+"""), "")
+        if (bare in GREETINGS) return false
+        // Skip code-pasting prompts
+        if (trimmed.contains("```") || trimmed.contains("<?php") || trimmed.contains("fun ") || trimmed.contains("def ")) {
+            return false
+        }
+        if (EXPLICIT_SEARCH_CUES.any { lower.contains(it) }) return true
+        return FRESH_INFO_CUES.any { lower.contains(it) }
+    }
+
+    fun buildCleanQuery(rawPrompt: String): String {
+        var q = rawPrompt.trim()
+        for (prefix in listOf("请帮我联网搜索", "帮我联网搜索", "联网搜索", "联网查一下", "上网查一下", "帮我搜一下", "帮我查一下", "请搜一下", "搜一下", "查一下")) {
+            if (q.startsWith(prefix)) {
+                q = q.removePrefix(prefix).trim('：', ':', '，', ',', ' ')
+                break
+            }
+        }
+        return q.ifBlank { rawPrompt.trim() }.take(96)
+    }
+
+    fun deriveGatewaySearchUrl(gatewayUrl: String, query: String): String? {
+        val base = gatewayUrl.trim()
+        if (!WebFetchHelper.isSafeHttpUrl(base)) return null
+        val encoded = URLEncoder.encode(query, Charsets.UTF_8.name())
+        val searchBase = when {
+            base.contains("/fetch") -> base.replace(Regex("""/fetch(?=[/?#]|$)"""), "/search")
+            base.contains("/search") -> base
+            else -> base.trimEnd('/') + "/search"
+        }
+        return when {
+            searchBase.contains("{q}") -> searchBase.replace("{q}", encoded)
+            searchBase.contains("?") -> {
+                val sep = if (searchBase.endsWith("?") || searchBase.endsWith("&")) "" else "&"
+                "${searchBase}${sep}q=$encoded"
+            }
+            else -> "$searchBase?q=$encoded"
+        }
+    }
+
+    suspend fun search(rawPrompt: String, config: WebFetchConfig): WebSearchResponse = withContext(Dispatchers.IO) {
+        val query = buildCleanQuery(rawPrompt)
+        val encodedQ = URLEncoder.encode(query, Charsets.UTF_8.name())
+        val ddgUrl = "https://html.duckduckgo.com/html/?q=$encodedQ"
+        val bingUrl = "https://www.bing.com/search?q=$encodedQ"
+
+        when (config.mode) {
+            BrowserProxyMode.REMOTE_GATEWAY -> {
+                val gwSearch = deriveGatewaySearchUrl(config.gatewayUrl, query)
+                if (gwSearch != null) {
+                    val directGwRes = tryGatewaySearchJsonOrText(gwSearch, query, config.gatewayToken)
+                    if (directGwRes != null && directGwRes.hits.isNotEmpty()) {
+                        return@withContext directGwRes
+                    }
+                }
+                // Seamless fallback: fetch DuckDuckGo HTML through user's /fetch gateway!
+                val fetched = WebFetchHelper.fetchPage(ddgUrl, config)
+                if (fetched.ok) {
+                    val parsed = parseDuckDuckGoHtml(fetched.rawHtml.ifBlank { fetched.readableText })
+                    if (parsed.isNotEmpty()) {
+                        return@withContext WebSearchResponse(true, query, parsed, "香港服务器网关")
+                    }
+                    // If gateway returned plain text summary directly
+                    val fallbackText = fetched.readableText.trim().take(1200)
+                    if (fallbackText.length >= 20) {
+                        return@withContext WebSearchResponse(
+                            true,
+                            query,
+                            listOf(WebSearchHit("香港网关检索摘要", ddgUrl, fallbackText)),
+                            "香港服务器网关"
+                        )
+                    }
+                }
+                WebSearchResponse(false, query, emptyList(), "香港服务器网关", fetched.errorMessage ?: "香港网关搜索无结果")
+            }
+
+            BrowserProxyMode.HTTP_PROXY -> {
+                val res = WebFetchHelper.fetchPage(ddgUrl, config)
+                if (res.ok) {
+                    val hits = parseDuckDuckGoHtml(res.rawHtml)
+                    if (hits.isNotEmpty()) {
+                        return@withContext WebSearchResponse(true, query, hits, res.viaLabel)
+                    }
+                }
+                val bingRes = WebFetchHelper.fetchPage(bingUrl, config)
+                if (bingRes.ok) {
+                    val hits = parseBingHtml(bingRes.rawHtml)
+                    if (hits.isNotEmpty()) {
+                        return@withContext WebSearchResponse(true, query, hits, bingRes.viaLabel)
+                    }
+                }
+                WebSearchResponse(false, query, emptyList(), res.viaLabel, res.errorMessage ?: bingRes.errorMessage ?: "代理搜索无结果")
+            }
+
+            BrowserProxyMode.DIRECT -> {
+                val bingRes = fetchHtmlDirect(bingUrl)
+                if (bingRes != null) {
+                    val hits = parseBingHtml(bingRes)
+                    if (hits.isNotEmpty()) {
+                        return@withContext WebSearchResponse(true, query, hits, "直连 Bing")
+                    }
+                }
+                val ddgRes = fetchHtmlDirect(ddgUrl)
+                if (ddgRes != null) {
+                    val hits = parseDuckDuckGoHtml(ddgRes)
+                    if (hits.isNotEmpty()) {
+                        return@withContext WebSearchResponse(true, query, hits, "直连 DuckDuckGo")
+                    }
+                }
+                WebSearchResponse(false, query, emptyList(), "直连", "未能获取联网搜索结果，可配置香港服务器网关后重试")
+            }
+        }
+    }
+
+    fun formatForSystemPrompt(response: WebSearchResponse): String {
+        if (!response.ok || response.hits.isEmpty()) return ""
+        return buildString {
+            appendLine("[联网检索结果 - 关键词：「${response.query}」· 通道：${response.viaLabel}]")
+            appendLine("请结合以下最新检索摘要作答；若引用具体数据或消息，请在句末简短标注来源站点名称或链接。切勿编造检索结果中没有的事实。")
+            response.hits.take(5).forEachIndexed { idx, hit ->
+                appendLine("${idx + 1}. ${hit.title}")
+                if (hit.snippet.isNotBlank()) appendLine("   摘要：${hit.snippet.take(220)}")
+                if (hit.url.isNotBlank()) appendLine("   链接：${hit.url}")
+            }
+        }.trim()
+    }
+
+    private fun tryGatewaySearchJsonOrText(
+        url: String,
+        query: String,
+        token: String
+    ): WebSearchResponse? {
+        return runCatching {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(18, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json,text/html,text/plain")
+                .apply {
+                    if (token.isNotBlank()) header("Authorization", "Bearer ${token.trim()}")
+                }
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty().trim()
+                if (body.isEmpty()) return@use null
+                val jsonHits = parseGatewayJson(body)
+                if (jsonHits.isNotEmpty()) {
+                    return@use WebSearchResponse(true, query, jsonHits, "香港服务器搜索接口")
+                }
+                val ddgHits = parseDuckDuckGoHtml(body)
+                if (ddgHits.isNotEmpty()) {
+                    return@use WebSearchResponse(true, query, ddgHits, "香港服务器搜索接口")
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    fun parseGatewayJson(body: String): List<WebSearchHit> = runCatching {
+        val arr = when {
+            body.startsWith("[") -> JSONArray(body)
+            body.startsWith("{") -> {
+                val obj = JSONObject(body)
+                obj.optJSONArray("results") ?: obj.optJSONArray("hits") ?: obj.optJSONArray("data") ?: JSONArray()
+            }
+            else -> return@runCatching emptyList()
+        }
+        buildList {
+            for (i in 0 until arr.length().coerceAtMost(6)) {
+                val item = arr.optJSONObject(i) ?: continue
+                val title = item.optString("title").trim()
+                val url = item.optString("url").ifBlank { item.optString("link") }.trim()
+                val snippet = item.optString("snippet").ifBlank { item.optString("content") }.trim()
+                if (title.isNotBlank() && (snippet.isNotBlank() || url.isNotBlank())) {
+                    add(WebSearchHit(title, url, snippet))
+                }
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    fun parseDuckDuckGoHtml(html: String): List<WebSearchHit> {
+        if (html.isBlank()) return emptyList()
+        val results = mutableListOf<WebSearchHit>()
+        val titleRx = Regex("""class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val snippetRx = Regex("""class="result__snippet"[^>]*>(.*?)</(?:a|div)>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val titles = titleRx.findAll(html).toList()
+        val snippets = snippetRx.findAll(html).toList()
+        for (i in titles.indices) {
+            if (results.size >= 5) break
+            val rawHref = cleanEntities(titles[i].groupValues[1])
+            val cleanUrl = if (rawHref.contains("uddg=")) {
+                runCatching {
+                    java.net.URLDecoder.decode(rawHref.substringAfter("uddg=").substringBefore("&"), "UTF-8")
+                }.getOrDefault(rawHref)
+            } else rawHref
+            val title = stripTags(titles[i].groupValues[2])
+            val snippet = snippets.getOrNull(i)?.let { stripTags(it.groupValues[1]) }.orEmpty()
+            if (title.isNotBlank()) {
+                results.add(WebSearchHit(title, cleanUrl, snippet))
+            }
+        }
+        return results
+    }
+
+    fun parseBingHtml(html: String): List<WebSearchHit> {
+        if (html.isBlank()) return emptyList()
+        val results = mutableListOf<WebSearchHit>()
+        val blockRx = Regex("""<li class="b_algo"[^>]*>([\s\S]*?)</li>""", RegexOption.IGNORE_CASE)
+        val linkRx = Regex("""<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val pRx = Regex("""<p[^>]*>(.*?)</p>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        for (block in blockRx.findAll(html)) {
+            if (results.size >= 5) break
+            val chunk = block.groupValues[1]
+            val lm = linkRx.find(chunk) ?: continue
+            val url = cleanEntities(lm.groupValues[1])
+            val title = stripTags(lm.groupValues[2])
+            val snippet = pRx.find(chunk)?.let { stripTags(it.groupValues[1]) }.orEmpty()
+            if (title.isNotBlank() && WebFetchHelper.isSafeHttpUrl(url)) {
+                results.add(WebSearchHit(title, url, snippet))
+            }
+        }
+        return results
+    }
+
+    private fun fetchHtmlDirect(url: String): String? = runCatching {
+        val client = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) OmniChat/1.2")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.isSuccessful) resp.body?.string()?.take(180_000) else null
+        }
+    }.getOrNull()
+
+    private fun stripTags(raw: String): String =
+        cleanEntities(raw.replace(Regex("""<[^>]+>"""), " "))
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+    private fun cleanEntities(raw: String): String =
+        raw.replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+}

@@ -58,6 +58,8 @@ data class AppPreferences(
     val browserProxyUsername: String = "",
     val browserGatewayUrl: String = "",
     val browserHomeUrl: String = "https://www.bing.com",
+    val autoWebSearchEnabled: Boolean = true,
+    val customSttHotwords: String = "",
     // App Self-Update Preferences
     val appUpdateUrl: String = AppUpdater.DEFAULT_UPDATE_URL,
     val autoCheckAppUpdate: Boolean = true,
@@ -101,6 +103,8 @@ class PreferencesStore(private val context: Context) {
     private val keyBrowserProxyUsername = stringPreferencesKey("browser_proxy_username")
     private val keyBrowserGatewayUrl = stringPreferencesKey("browser_gateway_url")
     private val keyBrowserHomeUrl = stringPreferencesKey("browser_home_url")
+    private val keyAutoWebSearch = booleanPreferencesKey("auto_web_search_enabled")
+    private val keyCustomSttHotwords = stringPreferencesKey("custom_stt_hotwords")
     private val keyAppUpdateUrl = stringPreferencesKey("app_update_url")
     private val keyAutoCheckAppUpdate = booleanPreferencesKey("auto_check_app_update")
     private val keyLastAppUpdateCheckAt = longPreferencesKey("last_app_update_check_at")
@@ -153,6 +157,8 @@ class PreferencesStore(private val context: Context) {
             browserProxyUsername = prefs[keyBrowserProxyUsername].orEmpty(),
             browserGatewayUrl = prefs[keyBrowserGatewayUrl].orEmpty(),
             browserHomeUrl = prefs[keyBrowserHomeUrl]?.takeIf { it.isNotBlank() } ?: "https://www.bing.com",
+            autoWebSearchEnabled = prefs[keyAutoWebSearch] ?: true,
+            customSttHotwords = prefs[keyCustomSttHotwords].orEmpty(),
             appUpdateUrl = prefs[keyAppUpdateUrl]?.takeIf { it.isNotBlank() } ?: AppUpdater.DEFAULT_UPDATE_URL,
             autoCheckAppUpdate = prefs[keyAutoCheckAppUpdate] ?: true,
             lastAppUpdateCheckAt = prefs[keyLastAppUpdateCheckAt] ?: 0L,
@@ -290,5 +296,13 @@ class PreferencesStore(private val context: Context) {
             it[keyBrowserGatewayUrl] = gatewayUrl.trim()
             it[keyBrowserHomeUrl] = homeUrl.trim().ifBlank { "https://www.bing.com" }
         }
+    }
+
+    suspend fun setAutoWebSearchEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[keyAutoWebSearch] = enabled }
+    }
+
+    suspend fun setCustomSttHotwords(raw: String) {
+        context.dataStore.edit { it[keyCustomSttHotwords] = raw }
     }
 }

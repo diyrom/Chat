@@ -15,6 +15,58 @@ object SpeechTechNormalizer {
 
     private data class LiteralRule(val pattern: Regex, val replacement: String)
 
+    @Volatile
+    private var customStandaloneMap: Map<String, String> = emptyMap()
+    @Volatile
+    private var customRules: List<LiteralRule> = emptyList()
+
+    /**
+     * Installs user-configured custom hotwords (one per line).
+     * Supported formats:
+     *   - `Tailscale` (canonicalizes lowercase/spaced casing to exact spelling)
+     *   - `Gemini=杰米,杰米奶` (maps aliases both standalone and inside sentences to `Gemini`)
+     */
+    fun setCustomHotwords(raw: String) {
+        val standalone = linkedMapOf<String, String>()
+        val rules = mutableListOf<LiteralRule>()
+        raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("#") }
+            .take(120)
+            .forEach { line ->
+                val parts = line.split('=', '＝', limit = 2)
+                val canonical = parts[0].trim()
+                if (canonical.isEmpty() || canonical.length > 48) return@forEach
+                val aliases = if (parts.size == 2) {
+                    parts[1].split(',', '，', '、', ';', '；')
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                } else emptyList()
+
+                if (aliases.isNotEmpty()) {
+                    aliases.forEach { a ->
+                        standalone[a] = canonical
+                        standalone[a.lowercase()] = canonical
+                    }
+                    val patternList = aliases.sortedByDescending { it.length }
+                    val alternation = patternList.joinToString("|") { alias ->
+                        if (alias.all { it.code < 128 }) {
+                            """(?<![A-Za-z0-9_])${Regex.escape(alias)}(?![A-Za-z0-9_])"""
+                        } else {
+                            Regex.escape(alias)
+                        }
+                    }
+                    rules.add(LiteralRule(Regex(alternation, RegexOption.IGNORE_CASE), canonical))
+                }
+                if (canonical.all { it.code < 128 && (it.isLetterOrDigit() || it in setOf('-', '_', '.', ' ')) }) {
+                    val escaped = Regex.escape(canonical)
+                    rules.add(LiteralRule(Regex("""(?<![A-Za-z0-9_])$escaped(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE), canonical))
+                }
+            }
+        customStandaloneMap = standalone
+        customRules = rules
+    }
+
     // 0. Standalone short-utterance recovery: when a user speaks a single English word alone,
     //    SenseVoice auto-mode frequently truncates it to a 2-char Chinese homophone.
     private val STANDALONE_PHONETIC_MAP: Map<String, String> = mapOf(
@@ -425,9 +477,21 @@ object SpeechTechNormalizer {
         if (input.isBlank()) return input
         var s = input
 
-        // 0. Check if entire short utterance is a standalone Chinese homophone for an English term
+        // 0. Custom user hotwords win first (standalone and inline)
         val bare = s.replace(EDGE_PUNCT_REGEX, "")
+        customStandaloneMap[bare]?.let { return it }
+        customStandaloneMap[bare.lowercase()]?.let { return it }
+
+        // 0b. Check if entire short utterance is a standalone Chinese homophone for an English term
         STANDALONE_PHONETIC_MAP[bare]?.let { return it }
+
+        // 0c. Apply user's inline custom hotword rules
+        val userRules = customRules
+        if (userRules.isNotEmpty()) {
+            for (rule in userRules) {
+                s = rule.pattern.replace(s, rule.replacement)
+            }
+        }
 
         // 1. Replace Chinese phonetic corruptions first
         for (rule in PHONETIC_RULES) {

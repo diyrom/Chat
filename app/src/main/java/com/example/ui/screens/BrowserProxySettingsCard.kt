@@ -70,7 +70,8 @@ fun BrowserProxySettingsCard(
         homeUrl: String
     ) -> Unit,
     onTestConnection: () -> Unit,
-    onOpenBrowser: () -> Unit
+    onOpenBrowser: () -> Unit,
+    onAutoWebSearchChange: (Boolean) -> Unit = {}
 ) {
     var mode by remember(preferences.browserProxyMode) { mutableStateOf(preferences.browserProxyMode) }
     var proxyHost by remember(preferences.browserProxyHost) { mutableStateOf(preferences.browserProxyHost) }
@@ -116,6 +117,25 @@ fun BrowserProxySettingsCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("聊天自动联网搜索", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "遇到最新消息、价格、查一下等问题时自动检索（优先走香港服务器网关，单接口 /fetch 即可联动搜索）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = preferences.autoWebSearchEnabled,
+                    onCheckedChange = onAutoWebSearchChange,
+                    modifier = Modifier.testTag("auto_web_search_switch")
+                )
+            }
 
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),

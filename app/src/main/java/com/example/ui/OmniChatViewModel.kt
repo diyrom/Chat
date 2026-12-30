@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.browser.BrowserProxyMode
 import com.example.browser.WebFetchConfig
 import com.example.browser.WebFetchHelper
+import com.example.browser.WebSearchHelper
 import com.example.data.local.AppDatabase
 import com.example.data.local.AppPreferences
 import com.example.data.local.AttachmentHelper
@@ -55,6 +56,7 @@ import com.example.call.LiveCallMode
 import com.example.call.LiveCallUiState
 import com.example.speech.SherpaDownloadSource
 import com.example.speech.SherpaModelUiState
+import com.example.speech.SpeechTechNormalizer
 import com.example.speech.SttEngineCoordinator
 import com.example.speech.SttMode
 import com.example.speech.SttRuntimeStatus
@@ -242,6 +244,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             repository.preferencesStore.preferencesFlow.collectLatest { prefs ->
+                SpeechTechNormalizer.setCustomHotwords(prefs.customSttHotwords)
                 _uiState.update { it.copy(preferences = prefs) }
                 if (!didRestoreLastConversation) {
                     didRestoreLastConversation = true
@@ -1290,6 +1293,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             var repetitionAborted = false
             val toolTraceLines = mutableListOf<String>()
             val executedToolCalls = mutableSetOf<String>()
+            var webSearchContext = ""
+            var webSearchTraceLine = ""
 
             val lastArchive = history.asReversed()
                 .flatMap { ChatAttachment.listFromJson(it.attachmentsJson) }
@@ -1307,6 +1312,21 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
             try {
                 val prefs = repository.preferencesStore.preferencesFlow.first()
+                val latestUserMsg = history.lastOrNull { it.role == "user" }
+                val latestPromptForSearch = latestUserMsg?.content.orEmpty()
+                val latestHasAttachments = latestUserMsg?.let {
+                    ChatAttachment.listFromJson(it.attachmentsJson).isNotEmpty()
+                } ?: false
+                if (prefs.autoWebSearchEnabled &&
+                    WebSearchHelper.shouldAutoSearch(latestPromptForSearch, latestHasAttachments)
+                ) {
+                    patchActiveStream(conversationId, text = "正在联网检索相关资料…", reasoning = "")
+                    val searchRes = WebSearchHelper.search(latestPromptForSearch, buildWebFetchConfig())
+                    if (searchRes.ok && searchRes.hits.isNotEmpty()) {
+                        webSearchContext = WebSearchHelper.formatForSystemPrompt(searchRes)
+                        webSearchTraceLine = "已自动联网检索「${searchRes.query}」· ${searchRes.hits.size} 条结果（${searchRes.viaLabel}）"
+                    }
+                }
                 for ((index, candidate) in candidates.withIndex()) {
                     // If this provider already failed with 401 in this chain, jump straight to another provider
                     if (candidate.provider.id in skippedAuthProviders) {
@@ -1350,9 +1370,14 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         timedOutBeforeFirstToken = false
                         repetitionAborted = false
 
-                        val prefixNote = if (toolTraceLines.isNotEmpty()) {
-                            toolTraceLines.joinToString("\n") + "\n\n"
-                        } else ""
+                        val prefixNote = buildString {
+                            if (webSearchTraceLine.isNotBlank()) {
+                                append(webSearchTraceLine).append("\n\n")
+                            }
+                            if (toolTraceLines.isNotEmpty()) {
+                                append(toolTraceLines.joinToString("\n")).append("\n\n")
+                            }
+                        }
 
                         coroutineScope {
                             val collectJob = launch {
@@ -1375,6 +1400,10 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                             if (isNotEmpty()) append("\n\n")
                                             append(inv)
                                         }
+                                    }
+                                    if (webSearchContext.isNotBlank()) {
+                                        if (isNotEmpty()) append("\n\n")
+                                        append(webSearchContext)
                                     }
                                     if (latestUserPrompt.length >= 80) {
                                         if (isNotEmpty()) append("\n\n")
@@ -1641,6 +1670,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     rawParsedContent
                 }
                 val parsedContent = buildString {
+                    if (webSearchTraceLine.isNotBlank()) {
+                        append(webSearchTraceLine).append("\n\n")
+                    }
                     if (toolTraceLines.isNotEmpty()) {
                         append(toolTraceLines.joinToString("\n")).append("\n\n")
                     }
@@ -2499,6 +2531,25 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             repository.preferencesStore.setSttMaxDurationSeconds(seconds)
             showToast("单次最长录音已设为 ${seconds} 秒（最后 10 秒滴声提醒）")
+        }
+    }
+
+    fun updateCustomSttHotwords(raw: String) {
+        viewModelScope.launch {
+            SpeechTechNormalizer.setCustomHotwords(raw)
+            repository.preferencesStore.setCustomSttHotwords(raw)
+            val count = raw.lineSequence()
+                .map { it.trim() }
+                .count { it.isNotEmpty() && !it.startsWith("#") }
+                .coerceAtMost(120)
+            showToast(if (count > 0) "已保存 $count 条自定义语音热词，实时生效" else "已清空自定义语音热词")
+        }
+    }
+
+    fun updateAutoWebSearchEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setAutoWebSearchEnabled(enabled)
+            showToast(if (enabled) "已开启聊天自动联网搜索" else "已关闭聊天自动联网搜索")
         }
     }
 
