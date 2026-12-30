@@ -51,7 +51,9 @@ data class AppPreferences(
     // App Self-Update Preferences
     val appUpdateUrl: String = AppUpdater.DEFAULT_UPDATE_URL,
     val autoCheckAppUpdate: Boolean = true,
-    val lastAppUpdateCheckAt: Long = 0L
+    val lastAppUpdateCheckAt: Long = 0L,
+    // Permanent Cross-Conversation Memory Preferences
+    val memoryAutoLearnEnabled: Boolean = true
 )
 
 class PreferencesStore(private val context: Context) {
@@ -84,6 +86,7 @@ class PreferencesStore(private val context: Context) {
     private val keyAppUpdateUrl = stringPreferencesKey("app_update_url")
     private val keyAutoCheckAppUpdate = booleanPreferencesKey("auto_check_app_update")
     private val keyLastAppUpdateCheckAt = longPreferencesKey("last_app_update_check_at")
+    private val keyMemoryAutoLearn = booleanPreferencesKey("memory_auto_learn_enabled")
 
     val preferencesFlow: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
         AppPreferences(
@@ -124,7 +127,8 @@ class PreferencesStore(private val context: Context) {
             }.getOrDefault(VoiceLanguageMode.AUTO_ZH_EN),
             appUpdateUrl = prefs[keyAppUpdateUrl]?.takeIf { it.isNotBlank() } ?: AppUpdater.DEFAULT_UPDATE_URL,
             autoCheckAppUpdate = prefs[keyAutoCheckAppUpdate] ?: true,
-            lastAppUpdateCheckAt = prefs[keyLastAppUpdateCheckAt] ?: 0L
+            lastAppUpdateCheckAt = prefs[keyLastAppUpdateCheckAt] ?: 0L,
+            memoryAutoLearnEnabled = prefs[keyMemoryAutoLearn] ?: true
         )
     }
 
@@ -230,5 +234,9 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setLastAppUpdateCheckAt(timestamp: Long) {
         context.dataStore.edit { it[keyLastAppUpdateCheckAt] = timestamp }
+    }
+
+    suspend fun setMemoryAutoLearnEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[keyMemoryAutoLearn] = enabled }
     }
 }

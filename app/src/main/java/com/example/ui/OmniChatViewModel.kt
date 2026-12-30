@@ -42,6 +42,9 @@ import com.example.routing.ProviderRefreshSummary
 import com.example.routing.RecheckInterval
 import com.example.routing.RouteCandidate
 import com.example.routing.RouteTaskType
+import com.example.memory.LongTermMemoryManager
+import com.example.memory.MemoryCategory
+import com.example.memory.MemoryEntry
 import com.example.service.StreamingForegroundService
 import com.example.data.model.ApiProtocol
 import com.example.call.LiveCallController
@@ -122,6 +125,7 @@ data class MainUiState(
     val pendingCleanupHint: String = "",
     val messageZipExports: Map<String, RepackResult> = emptyMap(),
     val healthRecords: Map<String, ModelHealthRecord> = emptyMap(),
+    val longTermMemories: List<MemoryEntry> = emptyList(),
     val isProbingHealth: Boolean = false,
     val healthProbeProgress: String = "",
     val pendingWeatherRequestId: String? = null,
@@ -141,6 +145,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private val db = AppDatabase.getInstance(application)
     private val keyVault = KeyVault(application)
     private val healthManager = ModelHealthManager.createAndroid(application)
+    private val memoryManager = LongTermMemoryManager.createAndroid(application)
     private val repository = ChatRepository(
         providerDao = db.providerDao(),
         conversationDao = db.conversationDao(),
@@ -220,6 +225,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             healthManager.records.collectLatest { map ->
                 _uiState.update { it.copy(healthRecords = map) }
+            }
+        }
+        viewModelScope.launch {
+            memoryManager.memories.collectLatest { list ->
+                _uiState.update { it.copy(longTermMemories = list) }
             }
         }
         viewModelScope.launch {
@@ -556,6 +566,41 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun updateMemoryAutoLearn(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.preferencesStore.setMemoryAutoLearnEnabled(enabled)
+            showToast(if (enabled) "已开启自动学习与跨对话永久记忆" else "已暂停自动学习（现有记忆仍受保护保留）")
+        }
+    }
+
+    fun addManualMemory(content: String, category: MemoryCategory) {
+        val saved = memoryManager.addManualMemory(content, category)
+        if (saved != null) {
+            showToast("已永久记住（已锁定保护，删对话不会丢失）")
+        } else {
+            showToast("请输入有效的记忆内容")
+        }
+    }
+
+    fun toggleMemoryLock(id: String, locked: Boolean) {
+        if (memoryManager.setLocked(id, locked)) {
+            showToast(if (locked) "已锁定保护，防止误删" else "已解锁该条记忆，现可手动删除")
+        }
+    }
+
+    fun deleteUnlockedMemory(id: String) {
+        if (memoryManager.deleteIfUnlocked(id)) {
+            showToast("已删除该条未锁定记忆")
+        } else {
+            showToast("该条记忆处于锁定保护状态，请先解锁再删除")
+        }
+    }
+
+    fun clearAllMemoriesConfirmed() {
+        memoryManager.clearAllExplicitlyConfirmed()
+        showToast("已永久清空长期记忆库")
+    }
+
     fun checkAppUpdateManual(rawUrl: String? = null) {
         viewModelScope.launch {
             val prefs = repository.preferencesStore.preferencesFlow.first()
@@ -724,6 +769,29 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             val cleanupPlan = ChatCleanupAgent.detectCleanupIntent(prompt)
             if (cleanupPlan != null) {
                 proposeCleanupPlan(cleanupPlan)
+                return
+            }
+            if (LongTermMemoryManager.isBlockedClearMemoryCommand(prompt)) {
+                replyLocallyAsWanyang(
+                    prompt,
+                    "长期记忆库已启用**防误删锁定保护**，无法通过对话框一句话直接清空，删除对话或清空全部聊天记录也不会影响它。若确实需要清理，请前往「偏好设置 → 长期记忆库（防误删）」完成解锁与二次验证。",
+                    autoSpeak = false
+                )
+                return
+            }
+            if (LongTermMemoryManager.isMemoryQuery(prompt)) {
+                replyLocallyAsWanyang(prompt, memoryManager.buildChatSummaryReport(), autoSpeak = false)
+                return
+            }
+            val explicitRemember = LongTermMemoryManager.detectExplicitRemember(prompt)
+            if (explicitRemember != null) {
+                val saved = memoryManager.learnFromUserMessage(prompt)
+                val note = saved.firstOrNull()?.content ?: explicitRemember
+                replyLocallyAsWanyang(
+                    prompt,
+                    "好的，我已将这条内容存入**长期记忆库（已锁定保护）**：\n\n> $note\n\n以后不管你新开对话框、切换模型还是删除所有聊天记录，我都会记得。",
+                    autoSpeak = false
+                )
                 return
             }
             val appCommand = AppControlAgent.detectCommand(prompt)
@@ -1284,6 +1352,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                         append(prefs.globalSystemPrompt.trim())
                                     }
                                     val latestUserPrompt = history.lastOrNull { it.role == "user" }?.content.orEmpty()
+                                    val memoryBlock = memoryManager.buildMemorySystemContext(latestUserPrompt)
+                                    if (memoryBlock.isNotBlank()) {
+                                        if (isNotEmpty()) append("\n\n")
+                                        append(memoryBlock)
+                                    }
                                     if (ModelCatalogInspector.shouldInjectInventoryContext(latestUserPrompt)) {
                                         val inv = ModelCatalogInspector.buildCompactInventoryContext(
                                             providers = _uiState.value.providers,
@@ -1594,6 +1667,17 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 )
                 if (errorMsg == null || parsedContent.isNotBlank()) {
                     repository.touchConversation(conversationId, activeCandidate.provider.id, activeCandidate.model)
+                }
+                if (_uiState.value.preferences.memoryAutoLearnEnabled && errorMsg == null && !repetitionAborted && rawParsedContent.isNotBlank()) {
+                    val latestUserPrompt = history.lastOrNull { it.role == "user" }?.content.orEmpty()
+                    val convTitle = _uiState.value.conversations.firstOrNull { it.id == conversationId }?.title.orEmpty()
+                    memoryManager.learnFromUserMessage(latestUserPrompt)
+                    memoryManager.recordConversationTopic(
+                        conversationId = conversationId,
+                        conversationTitle = convTitle,
+                        userMessage = latestUserPrompt,
+                        assistantReply = rawParsedContent
+                    )
                 }
                 removeActiveStream(conversationId, expectedMessageId = assistantMsgId)
                 activeStreamJobs.remove(conversationId, coroutineContext[Job])
@@ -2622,8 +2706,13 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         }
 
         val prefs = repository.preferencesStore.preferencesFlow.first()
+        val callMemoryBlock = memoryManager.buildMemorySystemContext(userPrompt, maxChars = 1100)
         val callSystemPrompt = buildString {
             append(prefs.globalSystemPrompt.trim())
+            if (callMemoryBlock.isNotBlank()) {
+                append("\n\n")
+                append(callMemoryBlock)
+            }
             append("\n\n当前处于实时语音/视频通话模式：")
             append("请用自然、口语化、像真人打电话一样的简体中文直接回复，尽量控制在 2 到 4 句话内，不要输出 Markdown 标题、表格或冗余代码块。")
             if (needsVision) {
@@ -2732,6 +2821,16 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     )
                 )
                 repository.touchConversation(convId, candidate.provider.id, candidate.model)
+                if (prefs.memoryAutoLearnEnabled && !isAutoScan) {
+                    val convTitle = _uiState.value.conversations.firstOrNull { it.id == convId }?.title.orEmpty()
+                    memoryManager.learnFromUserMessage(userPrompt)
+                    memoryManager.recordConversationTopic(
+                        conversationId = convId,
+                        conversationTitle = convTitle,
+                        userMessage = userPrompt,
+                        assistantReply = finalCandidateReply
+                    )
+                }
                 return finalCandidateReply to modelLabel
             }
 

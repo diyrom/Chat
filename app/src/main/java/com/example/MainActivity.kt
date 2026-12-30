@@ -194,6 +194,13 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onSaveAppUpdateConfig = viewModel::updateAppUpdateConfig,
                         onCheckAppUpdate = { url -> viewModel.checkAppUpdateManual(url) },
                         onDownloadAndInstallUpdate = viewModel::downloadAndInstallAppUpdate,
+                        longTermMemories = state.longTermMemories,
+                        onMemoryAutoLearnChange = viewModel::updateMemoryAutoLearn,
+                        onAddManualMemory = viewModel::addManualMemory,
+                        onToggleMemoryLock = viewModel::toggleMemoryLock,
+                        onDeleteUnlockedMemory = viewModel::deleteUnlockedMemory,
+                        onClearAllMemoriesConfirmed = viewModel::clearAllMemoriesConfirmed,
+                        onShowToast = viewModel::showToast,
                         onClearAllHistory = viewModel::clearAllHistory
                     )
                 }

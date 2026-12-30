@@ -26,7 +26,9 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
@@ -84,6 +86,9 @@ import com.example.tts.TtsToneStyle
 import com.example.tts.TtsUiState
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.ThemeMode
+import com.example.memory.MemoryCategory
+import com.example.memory.MemoryEntry
+import com.example.ui.components.MemoryVaultSheet
 import com.example.update.AppUpdateUiState
 import com.example.update.AppUpdater
 
@@ -127,6 +132,13 @@ fun SettingsScreen(
     onSaveAppUpdateConfig: (url: String, autoCheck: Boolean) -> Unit,
     onCheckAppUpdate: (url: String) -> Unit,
     onDownloadAndInstallUpdate: () -> Unit,
+    longTermMemories: List<MemoryEntry> = emptyList(),
+    onMemoryAutoLearnChange: (Boolean) -> Unit = {},
+    onAddManualMemory: (content: String, category: MemoryCategory) -> Unit = { _, _ -> },
+    onToggleMemoryLock: (id: String, locked: Boolean) -> Unit = { _, _ -> },
+    onDeleteUnlockedMemory: (id: String) -> Unit = {},
+    onClearAllMemoriesConfirmed: () -> Unit = {},
+    onShowToast: (String) -> Unit = {},
     onClearAllHistory: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -141,6 +153,7 @@ fun SettingsScreen(
     var showTtsKey by remember { mutableStateOf(false) }
     var updateUrlInput by remember(preferences.appUpdateUrl) { mutableStateOf(preferences.appUpdateUrl) }
     var showUpdateGuide by remember { mutableStateOf(false) }
+    var showMemorySheet by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -902,6 +915,90 @@ fun SettingsScreen(
                 }
             }
 
+            // Protected Permanent Memory Vault Card
+            item {
+                val lockedCount = remember(longTermMemories) { longTermMemories.count { it.locked } }
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.testTag("memory_vault_settings_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                Icons.Rounded.Psychology,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "长期记忆库（防误删）",
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Text(
+                                        text = "${longTermMemories.size} 条已保护",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = "独立双备份存储，与聊天记录完全隔离。无论删除单个还是清空全部对话框，AI 依然记得你的称呼、习惯喜好、设备项目和近期聊过的事（当前 $lockedCount 条已锁定保护）。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "自动学习并跨对话记住",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = preferences.memoryAutoLearnEnabled,
+                                onCheckedChange = onMemoryAutoLearnChange,
+                                modifier = Modifier.testTag("settings_memory_auto_learn_switch")
+                            )
+                        }
+                        Button(
+                            onClick = { showMemorySheet = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("open_memory_vault_button")
+                        ) {
+                            Icon(Icons.Rounded.Psychology, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("查看与管理永久记忆")
+                        }
+                    }
+                }
+            }
+
             item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -944,11 +1041,25 @@ fun SettingsScreen(
         }
     }
 
+    if (showMemorySheet) {
+        MemoryVaultSheet(
+            memories = longTermMemories,
+            autoLearnEnabled = preferences.memoryAutoLearnEnabled,
+            onToggleAutoLearn = onMemoryAutoLearnChange,
+            onAddMemory = onAddManualMemory,
+            onToggleLock = onToggleMemoryLock,
+            onDeleteUnlocked = onDeleteUnlockedMemory,
+            onClearAllConfirmed = onClearAllMemoriesConfirmed,
+            onShowHint = onShowToast,
+            onDismiss = { showMemorySheet = false }
+        )
+    }
+
     if (showClearDialog) {
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             title = { Text("清空本地记录") },
-            text = { Text("此操作会删除所有历史对话与视频任务记录，但保留您的 API 接口与密钥配置。") },
+            text = { Text("此操作会删除所有历史对话与视频任务记录，但保留您的 API 接口与密钥配置，以及受保护的「长期记忆库」（AI 仍会记得您的习惯与聊过的事）。") },
             confirmButton = {
                 Button(
                     onClick = {
