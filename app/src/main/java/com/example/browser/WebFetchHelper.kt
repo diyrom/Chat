@@ -58,6 +58,36 @@ object WebFetchHelper {
     private const val MAX_BODY_CHARS = 250_000
     private const val MAX_READABLE_CHARS = 18_000
     private const val MAX_RESOURCE_BYTES = 8 * 1024 * 1024 // 8 MB safety cap per subresource
+    const val MOBILE_CHROME_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val HEAVY_SPA_HOSTS = listOf(
+        "x.com", "twitter.com", "instagram.com", "threads.net", "youtube.com", "facebook.com"
+    )
+
+    /**
+     * Detects heavy single-page apps (e.g. x.com) or JS-shell responses that cannot run properly
+     * inside a GET-only remote HTML relay (missing POST GraphQL, HttpOnly cookies, strict CORS).
+     */
+    fun detectHeavySpaFallbackReason(url: String, rawHtml: String, readableText: String): String? {
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        val cleanHost = host.removePrefix("www.").removePrefix("mobile.")
+        val matchedSpa = HEAVY_SPA_HOSTS.firstOrNull { cleanHost == it || cleanHost.endsWith(".$it") }
+        val lowerHtml = rawHtml.lowercase()
+        val jsShellHint = lowerHtml.contains("javascript is not available") ||
+            lowerHtml.contains("please enable javascript") ||
+            lowerHtml.contains("enable javascript to run") ||
+            (rawHtml.contains("<script", ignoreCase = true) && readableText.trim().length < 80)
+        return when {
+            matchedSpa != null && (jsShellHint || readableText.trim().length < 400) ->
+                "$cleanHost 依赖动态脚本、POST 接口与登录态 Cookie，当前的 GET 转发模式无法完整渲染交互页面。建议改用直连/VPN 或外部浏览器打开。"
+            matchedSpa != null ->
+                "$cleanHost 为复杂动态站点，通过香港 GET 转发可能出现加载卡顿或无法交互；如遇异常可一键切换直连/VPN 或外部浏览器。"
+            jsShellHint ->
+                "该网页需要完整浏览器环境与动态脚本才能显示内容，建议改用直连/VPN 或外部浏览器打开。"
+            else -> null
+        }
+    }
 
     @Volatile
     private var cachedProxyKey: String = ""
@@ -204,7 +234,7 @@ object WebFetchHelper {
         try {
             val reqBuilder = Request.Builder()
                 .url(requestUrl)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) OmniChat/1.2")
+                .header("User-Agent", MOBILE_CHROME_UA)
                 .header("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             if (config.mode == BrowserProxyMode.REMOTE_GATEWAY && config.gatewayToken.isNotBlank()) {
@@ -338,7 +368,7 @@ object WebFetchHelper {
         return runCatching {
             val reqBuilder = Request.Builder()
                 .url(requestUrl)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) OmniChat/1.2")
+                .header("User-Agent", MOBILE_CHROME_UA)
                 .header("Accept", acceptHeader)
                 .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             if (config.mode == BrowserProxyMode.REMOTE_GATEWAY && config.gatewayToken.isNotBlank()) {

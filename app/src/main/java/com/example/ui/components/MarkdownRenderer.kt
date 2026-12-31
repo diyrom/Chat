@@ -64,6 +64,8 @@ sealed class MdBlock {
     data class Quote(val text: String) : MdBlock()
     data class BulletItem(val marker: String, val text: String) : MdBlock()
     data class ToolStatus(val label: String) : MdBlock()
+    data class CardGroup(val group: RichCardGroup) : MdBlock()
+    data class CardLoading(val label: String = "正在生成推荐卡片…") : MdBlock()
 }
 
 private fun guessLanguageFromPath(path: String): String {
@@ -198,12 +200,32 @@ fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
             val lang = trimmed.removePrefix("```").trim()
             val codeBuf = StringBuilder()
             i++
-            while (i < lines.size && !lines[i].trimStart().startsWith("```")) {
+            var closed = false
+            while (i < lines.size) {
+                if (lines[i].trimStart().startsWith("```")) {
+                    closed = true
+                    break
+                }
                 if (codeBuf.isNotEmpty()) codeBuf.append("\n")
                 codeBuf.append(lines[i])
                 i++
             }
-            blocks.add(MdBlock.CodeBlock(lang, codeBuf.toString()))
+            val langLower = lang.lowercase()
+            if (langLower == "omnicard" || langLower == "card") {
+                val parsed = if (closed) parseRichCardGroup(codeBuf.toString()) else null
+                when {
+                    parsed != null -> blocks.add(MdBlock.CardGroup(parsed))
+                    !closed -> blocks.add(MdBlock.CardLoading("正在生成推荐卡片…"))
+                    else -> {
+                        val fallback = codeBuf.toString().trim()
+                        if (fallback.isNotBlank()) {
+                            blocks.add(MdBlock.CodeBlock(lang, fallback, title = "推荐卡片数据"))
+                        }
+                    }
+                }
+            } else {
+                blocks.add(MdBlock.CodeBlock(lang, codeBuf.toString()))
+            }
             i++
             continue
         }
@@ -253,7 +275,8 @@ fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
 @Composable
 fun MarkdownMessageBody(
     content: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenUrl: (String) -> Unit = {}
 ) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
     Column(
@@ -329,6 +352,13 @@ fun MarkdownMessageBody(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                     )
                 }
+                is MdBlock.CardGroup -> RichCardStrip(
+                    group = block.group,
+                    onOpenUrl = onOpenUrl
+                )
+                is MdBlock.CardLoading -> RichCardLoadingPlaceholder(
+                    label = block.label
+                )
             }
         }
     }

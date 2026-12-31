@@ -210,7 +210,8 @@ fun ChatScreen(
     onSttModeChange: (SttMode) -> Unit,
     onSttLanguageChange: (VoiceLanguageMode) -> Unit,
     onStartLiveCall: (LiveCallMode) -> Unit,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    onOpenUrl: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -765,6 +766,7 @@ fun ChatScreen(
                                         onPlayVideo = { activeVideoPlayer = it },
                                         onDeleteVideo = onDeleteVideoTask,
                                         onOpenWorkspace = { onNavigate(AppScreen.WORKSPACE) },
+                                        onOpenUrl = onOpenUrl,
                                         onSpeakToggle = { onSpeakMessage(msg.id, displayText) },
                                         onRegenerate = { onRegenerateMessage(msg) },
                                         onDelete = { onDeleteMessage(msg.id) }
@@ -1451,6 +1453,7 @@ private fun AssistantMessageItem(
     onPlayVideo: (VideoTaskEntity) -> Unit,
     onDeleteVideo: (String) -> Unit,
     onOpenWorkspace: () -> Unit,
+    onOpenUrl: (String) -> Unit = {},
     onSpeakToggle: () -> Unit,
     onRegenerate: () -> Unit,
     onDelete: () -> Unit
@@ -1535,7 +1538,7 @@ private fun AssistantMessageItem(
             }
         } else {
             SelectionContainer {
-                MarkdownMessageBody(content = displayText)
+                MarkdownMessageBody(content = displayText, onOpenUrl = onOpenUrl)
             }
         }
 

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -53,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -131,6 +133,7 @@ fun InAppBrowserScreen(
     var canGoForward by remember { mutableStateOf(false) }
     var proxyLoading by remember { mutableStateOf(false) }
     var proxyResult by remember { mutableStateOf<WebFetchResult?>(null) }
+    var spaFallbackReason by remember { mutableStateOf<String?>(null) }
 
     // Dedicated history stack for HK Visual Web mode (so Back/Forward work across clicked links)
     var hkHistory by remember { mutableStateOf(listOf<String>()) }
@@ -168,6 +171,7 @@ fun InAppBrowserScreen(
         loadProgress = 18
         proxyLoading = true
         proxyResult = null
+        spaFallbackReason = null
         focusManager.clearFocus()
         scope.launch {
             val res = WebFetchHelper.fetchPage(target, latestConfig)
@@ -186,6 +190,11 @@ fun InAppBrowserScreen(
                         hkHistoryIndex = hkHistory.lastIndex
                     }
                 }
+                spaFallbackReason = WebFetchHelper.detectHeavySpaFallbackReason(
+                    url = res.finalUrl,
+                    rawHtml = res.rawHtml,
+                    readableText = res.readableText
+                )
                 val htmlToRender = if (res.rawHtml.isNotBlank()) {
                     res.rawHtml
                 } else {
@@ -217,9 +226,15 @@ fun InAppBrowserScreen(
         currentUrl = target
         focusManager.clearFocus()
         when (activeMode) {
-            InAppBrowserMode.READER_TEXT -> loadReaderViaProxy(target)
+            InAppBrowserMode.READER_TEXT -> {
+                spaFallbackReason = null
+                loadReaderViaProxy(target)
+            }
             InAppBrowserMode.HK_VISUAL_WEB -> loadVisualViaHk(target, pushHistory = true)
-            InAppBrowserMode.DIRECT_WEB -> webViewRef.value?.loadUrl(target)
+            InAppBrowserMode.DIRECT_WEB -> {
+                spaFallbackReason = null
+                webViewRef.value?.loadUrl(target)
+            }
         }
     }
 
@@ -422,6 +437,7 @@ fun InAppBrowserScreen(
                             selected = activeMode == InAppBrowserMode.DIRECT_WEB,
                             onClick = {
                                 activeMode = InAppBrowserMode.DIRECT_WEB
+                                spaFallbackReason = null
                                 webViewRef.value?.loadUrl(WebFetchHelper.normalizeInputToUrl(currentUrl))
                             },
                             leadingIcon = {
@@ -448,6 +464,7 @@ fun InAppBrowserScreen(
                             selected = activeMode == InAppBrowserMode.READER_TEXT,
                             onClick = {
                                 activeMode = InAppBrowserMode.READER_TEXT
+                                spaFallbackReason = null
                                 loadReaderViaProxy(currentUrl)
                             },
                             leadingIcon = {
@@ -512,17 +529,100 @@ fun InAppBrowserScreen(
                         onRetry = { loadReaderViaProxy(currentUrl) }
                     )
                 } else {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.apply {
-                                    javaScriptEnabled = true
-                                    domStorageEnabled = true
-                                    loadWithOverviewMode = true
-                                    useWideViewPort = true
-                                    builtInZoomControls = true
-                                    displayZoomControls = false
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        AnimatedVisibility(
+                            visible = activeMode == InAppBrowserMode.HK_VISUAL_WEB && !spaFallbackReason.isNullOrBlank()
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("spa_fallback_banner")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.WarningAmber,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = "动态站点兼容提示",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                    Text(
+                                        text = spaFallbackReason.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                activeMode = InAppBrowserMode.DIRECT_WEB
+                                                spaFallbackReason = null
+                                                webViewRef.value?.loadUrl(WebFetchHelper.normalizeInputToUrl(currentUrl))
+                                            },
+                                            modifier = Modifier.testTag("spa_switch_direct_btn")
+                                        ) {
+                                            Text("直连/VPN打开", fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (WebFetchHelper.isSafeHttpUrl(currentUrl)) {
+                                                    runCatching {
+                                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                                                    }.onFailure { onShowToast("未找到系统浏览器") }
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("spa_open_external_btn")
+                                        ) {
+                                            Text("外部浏览器", fontSize = 12.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                activeMode = InAppBrowserMode.READER_TEXT
+                                                spaFallbackReason = null
+                                                loadReaderViaProxy(currentUrl)
+                                            },
+                                            modifier = Modifier.testTag("spa_switch_reader_btn")
+                                        ) {
+                                            Text("纯文本抓取", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        AndroidView(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.apply {
+                                        javaScriptEnabled = true
+                                        domStorageEnabled = true
+                                        userAgentString = WebFetchHelper.MOBILE_CHROME_UA
+                                        loadWithOverviewMode = true
+                                        useWideViewPort = true
+                                        builtInZoomControls = true
+                                        displayZoomControls = false
                                     allowFileAccess = false
                                     allowContentAccess = false
                                     @Suppress("DEPRECATION")
@@ -608,14 +708,15 @@ fun InAppBrowserScreen(
                                     }
                                 }
                                 webViewRef.value = this
-                                if (latestMode == InAppBrowserMode.HK_VISUAL_WEB && latestConfig.mode != BrowserProxyMode.DIRECT) {
-                                    loadVisualViaHk(startUrl, pushHistory = true)
-                                } else {
-                                    loadUrl(startUrl)
+                                    if (latestMode == InAppBrowserMode.HK_VISUAL_WEB && latestConfig.mode != BrowserProxyMode.DIRECT) {
+                                        loadVisualViaHk(startUrl, pushHistory = true)
+                                    } else {
+                                        loadUrl(startUrl)
+                                    }
                                 }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }

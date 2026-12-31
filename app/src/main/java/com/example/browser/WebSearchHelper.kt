@@ -103,7 +103,11 @@ object WebSearchHelper {
             appendLine("- App 已内置浏览器（支持直接打开网页、香港节点读取正文并总结）。")
             appendLine("- 聊天自动联网搜索：当前${searchState}；网络策略：${channel}。")
             appendLine("- 若下文附带 [联网检索结果] 或 [网页正文读取]，请直接基于真实内容作答并简短注明来源，切勿声称没有联网或没有外网权限。")
-            append("- 若用户想打开内置浏览器或访问某网站，请直接提示他说「打开内置浏览器」或「访问 域名/网址」，切勿否认 App 已具备此功能；若本轮未触发搜索或检索失败，请如实说明开关与通道状态。")
+            appendLine("- 若用户想打开内置浏览器或访问某网站，请直接提示他说「打开内置浏览器」或「访问 域名/网址」，切勿否认 App 已具备此功能；若本轮未触发搜索或检索失败，请如实说明开关与通道状态。")
+            appendLine("- 当用户询问电影/剧集/商品/餐厅/地点/新闻/软件/网站推荐时，除了简洁文字总结外，请额外输出一个 ```omnicard 代码块（JSON，3~5 条），App 会自动在对话框内渲染为可点击跳转内置浏览器的卡片。格式示例：")
+            appendLine("```omnicard")
+            appendLine("{\"type\":\"movie\",\"items\":[{\"title\":\"片名\",\"tag\":\"类型 · 年份\",\"rating\":\"8.5\",\"desc\":\"一句看点\",\"url\":\"https://www.maoyan.com/query?kw=片名\",\"action\":\"去猫眼看评分\"}]}")
+            append("```（type 可选：movie / product / place / news / app / web；若检索结果里有真实 https 链接请优先填入 url）")
         }.trim()
     }
 
