@@ -215,6 +215,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     private var pendingWeatherIntent: WeatherIntent? = null
     // Tracks failed provider::model pairs per conversation so Retry always advances to the next model
     private val failedKeysByConversation = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+    private val lastWebSearchContextByConversation = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
     // Tracks last successful (providerId, model) per conversation to preserve context stability across follow-up turns
     private val lastSuccessfulByConversation = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
     private var lastWorkingVoiceCallCandidate: Pair<String, String>? = null
@@ -416,6 +417,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             repository.clearVideoTasks()
             val (deletedCount, freedBytes) = WorkspaceManager.clearAllUserFiles(getApplication())
             failedKeysByConversation.clear()
+            lastWebSearchContextByConversation.clear()
             lastSuccessfulByConversation.clear()
             _uiState.update { it.copy(pendingAttachments = emptyList(), messageZipExports = emptyMap()) }
             startNewChat()
@@ -729,6 +731,42 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
     suspend fun fetchModelsForConfig(config: ProviderConfig): Result<List<String>> {
         return AiApiClient.fetchModels(config)
+    }
+
+    fun importAttachments(uris: List<Uri>, forceType: AttachmentType? = null) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            importAttachment(uris.first(), forceType)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isImportingAttachment = true) }
+            val imported = mutableListOf<ChatAttachment>()
+            var failCount = 0
+            var lastErr: String? = null
+            for (uri in uris) {
+                val res = AttachmentHelper.importUri(getApplication(), uri, forceType)
+                res.fold(
+                    onSuccess = { imported.add(it) },
+                    onFailure = { err ->
+                        failCount++
+                        lastErr = err.message
+                    }
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    pendingAttachments = it.pendingAttachments + imported,
+                    isImportingAttachment = false
+                )
+            }
+            val msg = when {
+                imported.isNotEmpty() && failCount == 0 -> "已添加 ${imported.size} 个附件"
+                imported.isNotEmpty() -> "已添加 ${imported.size} 个附件（$failCount 个失败）"
+                else -> lastErr ?: "导入文件失败"
+            }
+            showToast(msg)
+        }
     }
 
     fun importAttachment(uri: Uri, forceType: AttachmentType? = null) {
@@ -1336,18 +1374,40 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         webSearchContext = "[网页正文读取失败] 已尝试读取 $directPageUrl（通道：${pageRes.viaLabel}），失败原因：$reason。请如实告知用户原因，并建议检查「偏好设置 → 联网检索与香港服务器代理」或在系统浏览器中打开该链接。"
                         webSearchTraceLine = "尝试读取网页失败（${pageRes.viaLabel}）：$reason"
                     }
-                } else if (prefs.autoWebSearchEnabled &&
-                    WebSearchHelper.shouldAutoSearch(latestPromptForSearch, latestHasAttachments)
-                ) {
-                    patchActiveStream(conversationId, text = "正在联网检索相关资料…", reasoning = "")
-                    val searchRes = WebSearchHelper.search(latestPromptForSearch, fetchCfg)
-                    if (searchRes.ok && searchRes.hits.isNotEmpty()) {
-                        webSearchContext = WebSearchHelper.formatForSystemPrompt(searchRes)
-                        webSearchTraceLine = "已自动联网检索「${searchRes.query}」· ${searchRes.hits.size} 条结果（${searchRes.viaLabel}）"
-                    } else {
-                        val reason = searchRes.errorMessage ?: "当前网络通道未返回结果"
-                        webSearchContext = "[联网检索未返回结果] 已尝试检索「${searchRes.query}」（通道：${searchRes.viaLabel}），原因：$reason。请如实告诉用户本次检索失败的原因，并建议在「偏好设置 → 联网检索与香港服务器代理」配置或测试香港网关，切勿声称 App 没有联网功能。"
-                        webSearchTraceLine = "已尝试联网检索「${searchRes.query}」，但未拿到结果（${searchRes.viaLabel}）"
+                } else if (prefs.autoWebSearchEnabled && !latestHasAttachments) {
+                    val isFollowUp = WebSearchHelper.isContinuationPrompt(latestPromptForSearch)
+                    val priorUserPrompts = history.dropLast(1)
+                        .filter { it.role == "user" }
+                        .map { it.content }
+                    val followUpQuery = if (isFollowUp) {
+                        WebSearchHelper.resolveFollowUpSearchQuery(latestPromptForSearch, priorUserPrompts)
+                    } else null
+                    val shouldRunFreshSearch = WebSearchHelper.shouldAutoSearch(latestPromptForSearch, false) || followUpQuery != null
+                    if (shouldRunFreshSearch) {
+                        val effectiveQuery = followUpQuery ?: latestPromptForSearch
+                        patchActiveStream(conversationId, text = "正在联网检索相关资料…", reasoning = "")
+                        val searchRes = WebSearchHelper.search(effectiveQuery, fetchCfg)
+                        if (searchRes.ok && searchRes.hits.isNotEmpty()) {
+                            webSearchContext = WebSearchHelper.formatForSystemPrompt(searchRes)
+                            webSearchTraceLine = "已自动联网检索「${searchRes.query}」· ${searchRes.hits.size} 条结果（${searchRes.viaLabel}）"
+                            lastWebSearchContextByConversation[conversationId] = webSearchContext to webSearchTraceLine
+                        } else {
+                            // If fresh follow-up search fails, reuse cached real results from this conversation when available
+                            val cached = lastWebSearchContextByConversation[conversationId]
+                            if (isFollowUp && cached != null) {
+                                webSearchContext = cached.first
+                                webSearchTraceLine = "${cached.second}（延续上轮结果）"
+                            } else {
+                                val reason = searchRes.errorMessage ?: "当前网络通道未返回结果"
+                                webSearchContext = "[联网检索未返回结果] 已尝试检索「${searchRes.query}」（通道：${searchRes.viaLabel}），原因：$reason。请如实告诉用户本次检索失败的原因，并建议在「偏好设置 → 联网检索与香港服务器代理」配置或测试香港网关，切勿假装正在搜索或输出“稍等一下”。"
+                                webSearchTraceLine = "已尝试联网检索「${searchRes.query}」，但未拿到结果（${searchRes.viaLabel}）"
+                            }
+                        }
+                    } else if (isFollowUp) {
+                        lastWebSearchContextByConversation[conversationId]?.let { cached ->
+                            webSearchContext = cached.first
+                            webSearchTraceLine = "${cached.second}（延续上轮结果）"
+                        }
                     }
                 }
                 for ((index, candidate) in candidates.withIndex()) {
@@ -1384,8 +1444,9 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                     var timedOutBeforeFirstToken = false
                     var didForceWrapUp = false
 
-                    val maxRounds = if (activeProjectDir != null) WorkspaceAgent.MAX_AGENT_ROUNDS else 1
+                    val maxRounds = if (activeProjectDir != null) WorkspaceAgent.MAX_AGENT_ROUNDS else 2
                     var round = 0
+                    var didAutoSearchRecovery = false
                     while (round <= maxRounds) {
                         round++
                         val roundFirstTokenTimeoutMs = if (round == 1) firstTokenTimeoutMs else 300_000L
@@ -1528,7 +1589,42 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
                         // Flush final round output cleanly
                         val (_, roundCleanContent) = splitThinkTags(rawContentBuilder.toString())
-                        if (errorMsg != null || cancelled || activeProjectDir == null) {
+                        if (errorMsg != null || cancelled) {
+                            break
+                        }
+                        // Normal chat recovery: catch models (e.g. MiniMax-M1) that emit a fake
+                        // "正在为你搜索…稍等一下" / "已联网检索…正在整理" stub and stop early!
+                        if (activeProjectDir == null) {
+                            val isFakeStub = WebSearchHelper.isFakeSearchStubResponse(roundCleanContent)
+                            if (isFakeStub && !didAutoSearchRecovery && round < maxRounds) {
+                                didAutoSearchRecovery = true
+                                val quotedQuery = WebSearchHelper.extractQuotedSearchQuery(roundCleanContent)
+                                val fallbackPrior = history.dropLast(1)
+                                    .filter { it.role == "user" }
+                                    .map { it.content }
+                                val recoveryQuery = quotedQuery
+                                    ?: WebSearchHelper.resolveFollowUpSearchQuery(latestPromptForSearch, fallbackPrior)
+                                    ?: latestPromptForSearch.takeIf { it.length >= 4 }
+                                if (prefs.autoWebSearchEnabled && !latestHasAttachments && !recoveryQuery.isNullOrBlank()) {
+                                    patchActiveStream(conversationId, text = "检测到回复提前中断，正在补齐真实联网检索…", reasoning = explicitReasoningBuilder.toString())
+                                    val recRes = WebSearchHelper.search(recoveryQuery, fetchCfg)
+                                    if (recRes.ok && recRes.hits.isNotEmpty()) {
+                                        webSearchContext = WebSearchHelper.formatForSystemPrompt(recRes)
+                                        webSearchTraceLine = "已自动联网检索「${recRes.query}」· ${recRes.hits.size} 条结果（${recRes.viaLabel}）"
+                                        lastWebSearchContextByConversation[conversationId] = webSearchContext to webSearchTraceLine
+                                    }
+                                }
+                                agentHistory.add(
+                                    MessageEntity(
+                                        id = UUID.randomUUID().toString(),
+                                        conversationId = conversationId,
+                                        role = "user",
+                                        content = "[系统纠正] 你刚才只输出了“正在搜索/稍等一下/正在整理”等占位提示就结束了回复，没有给出真正答案。不要再输出任何等待或检索中的提示，也不要等待下一轮——请立刻基于系统提示里已附带的真实 [联网检索结果]（若有）或你的知识，直接输出完整、具体、有条理的最终回答。",
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                )
+                                continue
+                            }
                             break
                         }
                         val hasPatchesAlready = WorkspaceManager.parseFilePatches(roundCleanContent).isNotEmpty() ||

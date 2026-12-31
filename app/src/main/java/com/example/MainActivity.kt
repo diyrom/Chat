@@ -107,6 +107,7 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onToggleManualDisable = viewModel::toggleManualModelDisabled,
                         onComposerModeChange = viewModel::setComposerMode,
                         onImportAttachment = viewModel::importAttachment,
+                        onImportAttachments = viewModel::importAttachments,
                         onAddPastedCode = viewModel::addPastedCode,
                         onRemoveAttachment = viewModel::removePendingAttachment,
                         onSendMessage = viewModel::sendMessage,

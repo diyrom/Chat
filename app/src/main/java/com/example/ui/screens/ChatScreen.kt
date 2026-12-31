@@ -194,6 +194,9 @@ fun ChatScreen(
     onToggleManualDisable: (providerId: String, model: String, disabled: Boolean) -> Unit = { _, _, _ -> },
     onComposerModeChange: (ComposerMode) -> Unit,
     onImportAttachment: (Uri, AttachmentType?) -> Unit,
+    onImportAttachments: (List<Uri>, AttachmentType?) -> Unit = { uris, type ->
+        uris.forEach { onImportAttachment(it, type) }
+    },
     onAddPastedCode: (String, String, String) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onSendMessage: (String) -> Unit,
@@ -362,8 +365,10 @@ fun ChatScreen(
     }
 
     val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri -> uri?.let { onImportAttachment(it, AttachmentType.IMAGE) } }
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
+    ) { uris ->
+        if (uris.isNotEmpty()) onImportAttachments(uris, AttachmentType.IMAGE)
+    }
 
     var pendingPhotoUri by remember { mutableStateOf<Uri?>(null) }
     var pendingVideoUri by remember { mutableStateOf<Uri?>(null) }
@@ -436,12 +441,16 @@ fun ChatScreen(
     }
 
     val docPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let { onImportAttachment(it, AttachmentType.DOCUMENT) } }
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) onImportAttachments(uris, AttachmentType.DOCUMENT)
+    }
 
     val codePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> uri?.let { onImportAttachment(it, AttachmentType.CODE) } }
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) onImportAttachments(uris, AttachmentType.CODE)
+    }
 
     val filteredConversations = remember(state.conversations, searchQuery) {
         if (searchQuery.isBlank()) state.conversations

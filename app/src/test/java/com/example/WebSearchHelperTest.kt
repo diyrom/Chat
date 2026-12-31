@@ -5,6 +5,7 @@ import com.example.browser.WebSearchHit
 import com.example.browser.WebSearchResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -119,6 +120,29 @@ class WebSearchHelperTest {
         val sysCtx = WebSearchHelper.buildRuntimeCapabilitySystemContext(autoWebSearchEnabled = true, config = gwCfg)
         assertTrue(sysCtx.contains("OmniChat 运行时能力状态"))
         assertTrue(sysCtx.contains("优先手机本地直连"))
-        assertTrue(sysCtx.contains("切勿声称没有联网"))
+        assertTrue(sysCtx.contains("绝对禁止"))
+    }
+
+    @Test
+    fun detectsFakeSearchStubAndResolvesFollowUpQueries() {
+        assertTrue(WebSearchHelper.isFakeSearchStubResponse("正在为你搜索 广州 2025 跨年烟花 & 活动地点，稍等一下..."))
+        assertTrue(WebSearchHelper.isFakeSearchStubResponse("已联网检索「2027年元旦档电影上映 好看推荐 评分」，正在为你整理..."))
+        assertTrue(WebSearchHelper.isFakeSearchStubResponse("抱歉，刚才的联网检索结果我还没拿到具体内容，让我直接为你重新检索一下元旦档电影：\n已联网检索「2027年1月1日 元旦档 电影上映 好看 推荐」正在获取最新数据..."))
+        assertFalse(WebSearchHelper.isFakeSearchStubResponse("推荐以下三部电影：\n1. 片A\n2. 片B\n3. 片C\n```omnicard\n{\"type\":\"movie\",\"items\":[]}\n```"))
+
+        assertEquals(
+            "2027年元旦档电影上映 好看推荐 评分",
+            WebSearchHelper.extractQuotedSearchQuery("已联网检索「2027年元旦档电影上映 好看推荐 评分」，正在为你整理...")
+        )
+
+        assertTrue(WebSearchHelper.isContinuationPrompt("继续"))
+        assertTrue(WebSearchHelper.isContinuationPrompt("那我可以准确的告诉你我在广州那你现在告诉我上一个问你的答案接着继续"))
+        val followUpQ = WebSearchHelper.resolveFollowUpSearchQuery(
+            latestPrompt = "我在广州，上一个问题接着继续",
+            priorUserPrompts = listOf("今晚去哪里跨年比较好，附近哪里可以看到烟花")
+        )
+        assertNotNull(followUpQ)
+        assertTrue(followUpQ!!.contains("广州"))
+        assertTrue(followUpQ.contains("跨年"))
     }
 }

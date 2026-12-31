@@ -107,7 +107,7 @@ fun AttachmentPickerSheet(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "支持直接拍照、录像或从安全选择器上传，无需全局存储权限",
+                text = "支持直接拍照、录像或多选上传图片/文件/代码，无需全局存储权限",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -142,7 +142,7 @@ fun AttachmentPickerSheet(
                 AttachOptionCard(
                     icon = Icons.Rounded.Image,
                     title = "相册图片",
-                    subtitle = "识图 / 图生视频",
+                    subtitle = "支持多选 · 识图 / 图生视频",
                     onClick = { onDismiss(); onPickImage() },
                     modifier = Modifier
                         .weight(1f)
@@ -151,7 +151,7 @@ fun AttachmentPickerSheet(
                 AttachOptionCard(
                     icon = Icons.Rounded.Description,
                     title = "文件 / ZIP",
-                    subtitle = "ZIP自动解压 / PDF / TXT",
+                    subtitle = "支持多选 · ZIP / PDF / TXT",
                     onClick = { onDismiss(); onPickDocument() },
                     modifier = Modifier
                         .weight(1f)
@@ -165,7 +165,7 @@ fun AttachmentPickerSheet(
                 AttachOptionCard(
                     icon = Icons.Rounded.Code,
                     title = "代码文件",
-                    subtitle = ".kt .py .js .java .go",
+                    subtitle = "支持多选 · .kt .php .py .js",
                     onClick = { onDismiss(); onPickCodeFile() },
                     modifier = Modifier
                         .weight(1f)
