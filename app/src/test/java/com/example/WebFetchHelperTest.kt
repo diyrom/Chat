@@ -62,4 +62,26 @@ class WebFetchHelperTest {
         assertEquals("01:05", VoiceInputController.formatDuration(65))
         assertEquals("02:00", VoiceInputController.formatDuration(120))
     }
+
+    @Test
+    fun parsesContentTypeAndInfersMime() {
+        val (htmlMime, htmlCharset) = WebFetchHelper.parseContentType("text/html; charset=utf-8", "https://example.com")
+        assertEquals("text/html", htmlMime)
+        assertEquals("utf-8", htmlCharset)
+
+        val (cssMime, _) = WebFetchHelper.parseContentType("application/octet-stream", "https://cdn.example.com/app.css?v=2")
+        assertEquals("text/css", cssMime)
+
+        val (imgMime, _) = WebFetchHelper.parseContentType(null, "https://img.example.com/logo.png")
+        assertEquals("image/png", imgMime)
+    }
+
+    @Test
+    fun wrapsPlainTextSafelyAsHtml() {
+        val html = WebFetchHelper.wrapPlainTextAsHtml("Test <Title>", "https://example.com", "line1\n<script>bad()</script>")
+        assertTrue(html.contains("&lt;Title&gt;"))
+        assertTrue(html.contains("&lt;script&gt;bad()&lt;/script&gt;"))
+        assertFalse(html.contains("<script>bad()</script>"))
+        assertTrue(html.contains("line1<br/>"))
+    }
 }

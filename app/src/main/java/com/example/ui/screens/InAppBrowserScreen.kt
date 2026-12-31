@@ -6,9 +6,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -62,6 +64,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -89,6 +92,12 @@ import org.json.JSONTokener
  *
  * Includes a one-tap "让 AI 总结此页" action that sends the page text straight into chat.
  */
+private enum class InAppBrowserMode {
+    DIRECT_WEB,
+    HK_VISUAL_WEB,
+    READER_TEXT
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun InAppBrowserScreen(
@@ -107,6 +116,12 @@ fun InAppBrowserScreen(
         WebFetchHelper.normalizeInputToUrl(initialUrl ?: fetchConfig.homeUrl)
     }
 
+    var activeMode by remember(fetchConfig.mode) {
+        mutableStateOf(
+            if (fetchConfig.mode != BrowserProxyMode.DIRECT) InAppBrowserMode.HK_VISUAL_WEB
+            else InAppBrowserMode.DIRECT_WEB
+        )
+    }
     var addressText by remember { mutableStateOf(startUrl) }
     var currentUrl by remember { mutableStateOf(startUrl) }
     var currentTitle by remember { mutableStateOf("内置浏览器") }
@@ -114,15 +129,18 @@ fun InAppBrowserScreen(
     var isLoading by remember { mutableStateOf(false) }
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
-    var useProxyReaderMode by remember(fetchConfig.mode) {
-        mutableStateOf(fetchConfig.mode != BrowserProxyMode.DIRECT)
-    }
     var proxyLoading by remember { mutableStateOf(false) }
     var proxyResult by remember { mutableStateOf<WebFetchResult?>(null) }
 
+    // Dedicated history stack for HK Visual Web mode (so Back/Forward work across clicked links)
+    var hkHistory by remember { mutableStateOf(listOf<String>()) }
+    var hkHistoryIndex by remember { mutableIntStateOf(-1) }
+
+    val latestMode by rememberUpdatedState(activeMode)
+    val latestConfig by rememberUpdatedState(fetchConfig)
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
 
-    fun loadViaProxy(rawInput: String) {
+    fun loadReaderViaProxy(rawInput: String) {
         val target = WebFetchHelper.normalizeInputToUrl(rawInput)
         addressText = target
         currentUrl = target
@@ -130,7 +148,7 @@ fun InAppBrowserScreen(
         proxyResult = null
         focusManager.clearFocus()
         scope.launch {
-            val res = WebFetchHelper.fetchPage(target, fetchConfig)
+            val res = WebFetchHelper.fetchPage(target, latestConfig)
             proxyLoading = false
             proxyResult = res
             if (res.ok) {
@@ -142,25 +160,115 @@ fun InAppBrowserScreen(
         }
     }
 
+    fun loadVisualViaHk(rawInput: String, pushHistory: Boolean = true) {
+        val target = WebFetchHelper.normalizeInputToUrl(rawInput)
+        addressText = target
+        currentUrl = target
+        isLoading = true
+        loadProgress = 18
+        proxyLoading = true
+        proxyResult = null
+        focusManager.clearFocus()
+        scope.launch {
+            val res = WebFetchHelper.fetchPage(target, latestConfig)
+            proxyLoading = false
+            proxyResult = res
+            if (res.ok) {
+                currentTitle = res.title.ifBlank { res.finalUrl }
+                currentUrl = res.finalUrl
+                addressText = res.finalUrl
+                if (pushHistory) {
+                    val trimmed = if (hkHistoryIndex in hkHistory.indices) {
+                        hkHistory.take(hkHistoryIndex + 1)
+                    } else hkHistory
+                    if (trimmed.lastOrNull() != res.finalUrl) {
+                        hkHistory = (trimmed + res.finalUrl).takeLast(30)
+                        hkHistoryIndex = hkHistory.lastIndex
+                    }
+                }
+                val htmlToRender = if (res.rawHtml.isNotBlank()) {
+                    res.rawHtml
+                } else {
+                    WebFetchHelper.wrapPlainTextAsHtml(
+                        title = currentTitle,
+                        url = res.finalUrl,
+                        text = res.readableText
+                    )
+                }
+                loadProgress = 65
+                webViewRef.value?.loadDataWithBaseURL(
+                    res.finalUrl,
+                    htmlToRender,
+                    "text/html",
+                    "UTF-8",
+                    res.finalUrl
+                )
+            } else {
+                isLoading = false
+                loadProgress = 0
+                onShowToast(res.errorMessage ?: "香港节点加载失败")
+            }
+        }
+    }
+
     fun navigateToInput(rawInput: String) {
         val target = WebFetchHelper.normalizeInputToUrl(rawInput)
         addressText = target
         currentUrl = target
         focusManager.clearFocus()
-        if (useProxyReaderMode) {
-            loadViaProxy(target)
-        } else {
-            webViewRef.value?.loadUrl(target)
+        when (activeMode) {
+            InAppBrowserMode.READER_TEXT -> loadReaderViaProxy(target)
+            InAppBrowserMode.HK_VISUAL_WEB -> loadVisualViaHk(target, pushHistory = true)
+            InAppBrowserMode.DIRECT_WEB -> webViewRef.value?.loadUrl(target)
         }
     }
 
-    BackHandler {
-        val wv = webViewRef.value
-        if (!useProxyReaderMode && wv != null && wv.canGoBack()) {
-            wv.goBack()
-        } else {
-            onBack()
+    fun goBackInBrowser(): Boolean {
+        return when (activeMode) {
+            InAppBrowserMode.HK_VISUAL_WEB -> {
+                if (hkHistoryIndex > 0) {
+                    hkHistoryIndex -= 1
+                    loadVisualViaHk(hkHistory[hkHistoryIndex], pushHistory = false)
+                    true
+                } else false
+            }
+            InAppBrowserMode.DIRECT_WEB -> {
+                val wv = webViewRef.value
+                if (wv != null && wv.canGoBack()) {
+                    wv.goBack()
+                    true
+                } else false
+            }
+            InAppBrowserMode.READER_TEXT -> false
         }
+    }
+
+    fun goForwardInBrowser() {
+        when (activeMode) {
+            InAppBrowserMode.HK_VISUAL_WEB -> {
+                if (hkHistoryIndex >= 0 && hkHistoryIndex < hkHistory.lastIndex) {
+                    hkHistoryIndex += 1
+                    loadVisualViaHk(hkHistory[hkHistoryIndex], pushHistory = false)
+                }
+            }
+            InAppBrowserMode.DIRECT_WEB -> webViewRef.value?.goForward()
+            InAppBrowserMode.READER_TEXT -> Unit
+        }
+    }
+
+    val effectiveCanGoBack = when (activeMode) {
+        InAppBrowserMode.HK_VISUAL_WEB -> hkHistoryIndex > 0
+        InAppBrowserMode.DIRECT_WEB -> canGoBack
+        InAppBrowserMode.READER_TEXT -> false
+    }
+    val effectiveCanGoForward = when (activeMode) {
+        InAppBrowserMode.HK_VISUAL_WEB -> hkHistoryIndex >= 0 && hkHistoryIndex < hkHistory.lastIndex
+        InAppBrowserMode.DIRECT_WEB -> canGoForward
+        InAppBrowserMode.READER_TEXT -> false
+    }
+
+    BackHandler {
+        if (!goBackInBrowser()) onBack()
     }
 
     DisposableEffect(Unit) {
@@ -183,14 +291,14 @@ fun InAppBrowserScreen(
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = {
-                    if (useProxyReaderMode) {
+                    if (activeMode == InAppBrowserMode.READER_TEXT) {
                         val res = proxyResult
                         if (res != null && res.ok && res.readableText.isNotBlank()) {
                             onSummarizePageInChat(res.title, res.finalUrl, res.readableText)
                         } else {
                             scope.launch {
                                 proxyLoading = true
-                                val fetched = WebFetchHelper.fetchPage(currentUrl, fetchConfig)
+                                val fetched = WebFetchHelper.fetchPage(currentUrl, latestConfig)
                                 proxyLoading = false
                                 proxyResult = fetched
                                 if (fetched.ok) {
@@ -200,6 +308,9 @@ fun InAppBrowserScreen(
                                 }
                             }
                         }
+                    } else if (activeMode == InAppBrowserMode.HK_VISUAL_WEB && proxyResult?.ok == true && proxyResult?.readableText?.isNotBlank() == true) {
+                        val res = proxyResult!!
+                        onSummarizePageInChat(res.title, res.finalUrl, res.readableText)
                     } else {
                         val wv = webViewRef.value
                         if (wv == null) {
@@ -308,43 +419,52 @@ fun InAppBrowserScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         FilterChip(
-                            selected = !useProxyReaderMode,
+                            selected = activeMode == InAppBrowserMode.DIRECT_WEB,
                             onClick = {
-                                useProxyReaderMode = false
+                                activeMode = InAppBrowserMode.DIRECT_WEB
                                 webViewRef.value?.loadUrl(WebFetchHelper.normalizeInputToUrl(currentUrl))
                             },
                             leadingIcon = {
                                 Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(15.dp))
                             },
-                            label = { Text("内置浏览", fontSize = 12.sp) },
+                            label = { Text("直连浏览", fontSize = 12.sp) },
                             modifier = Modifier.testTag("browser_mode_direct_chip")
                         )
+                        if (fetchConfig.mode != BrowserProxyMode.DIRECT) {
+                            FilterChip(
+                                selected = activeMode == InAppBrowserMode.HK_VISUAL_WEB,
+                                onClick = {
+                                    activeMode = InAppBrowserMode.HK_VISUAL_WEB
+                                    loadVisualViaHk(currentUrl, pushHistory = true)
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(15.dp))
+                                },
+                                label = { Text("香港网页浏览", fontSize = 12.sp) },
+                                modifier = Modifier.testTag("browser_mode_hk_visual_chip")
+                            )
+                        }
                         FilterChip(
-                            selected = useProxyReaderMode,
+                            selected = activeMode == InAppBrowserMode.READER_TEXT,
                             onClick = {
-                                useProxyReaderMode = true
-                                loadViaProxy(currentUrl)
+                                activeMode = InAppBrowserMode.READER_TEXT
+                                loadReaderViaProxy(currentUrl)
                             },
                             leadingIcon = {
-                                Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
                             },
-                            label = {
-                                Text(
-                                    if (fetchConfig.mode == BrowserProxyMode.DIRECT) "正文抓取" else "香港节点读取",
-                                    fontSize = 12.sp
-                                )
-                            },
+                            label = { Text("纯文本阅读", fontSize = 12.sp) },
                             modifier = Modifier.testTag("browser_mode_proxy_chip")
                         )
                         IconButton(
-                            onClick = { webViewRef.value?.goBack() },
-                            enabled = !useProxyReaderMode && canGoBack
+                            onClick = { goBackInBrowser() },
+                            enabled = effectiveCanGoBack
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "后退", modifier = Modifier.size(18.dp))
                         }
                         IconButton(
-                            onClick = { webViewRef.value?.goForward() },
-                            enabled = !useProxyReaderMode && canGoForward
+                            onClick = { goForwardInBrowser() },
+                            enabled = effectiveCanGoForward
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "前进", modifier = Modifier.size(18.dp))
                         }
@@ -366,9 +486,9 @@ fun InAppBrowserScreen(
                         }
                     }
 
-                    AnimatedVisibility(visible = isLoading && !useProxyReaderMode) {
+                    AnimatedVisibility(visible = (isLoading || proxyLoading) && activeMode != InAppBrowserMode.READER_TEXT) {
                         LinearProgressIndicator(
-                            progress = { (loadProgress / 100f).coerceIn(0.05f, 1f) },
+                            progress = { if (proxyLoading) 0.45f else (loadProgress / 100f).coerceIn(0.05f, 1f) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(2.dp)
@@ -383,13 +503,13 @@ fun InAppBrowserScreen(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                if (useProxyReaderMode) {
+                if (activeMode == InAppBrowserMode.READER_TEXT) {
                     ProxyReaderContent(
                         config = fetchConfig,
                         isLoading = proxyLoading,
                         result = proxyResult,
                         onOpenSettings = onOpenSettings,
-                        onRetry = { loadViaProxy(currentUrl) }
+                        onRetry = { loadReaderViaProxy(currentUrl) }
                     )
                 } else {
                     AndroidView(
@@ -418,15 +538,45 @@ fun InAppBrowserScreen(
                                     ): Boolean {
                                         val uri = request?.url ?: return true
                                         val scheme = uri.scheme?.lowercase().orEmpty()
-                                        if (scheme == "http" || scheme == "https") {
-                                            return false // keep inside hardened WebView
+                                        if (scheme != "http" && scheme != "https") {
+                                            return true // strictly block non-HTTP schemes
                                         }
-                                        return true // block non-HTTP schemes
+                                        if (latestMode == InAppBrowserMode.HK_VISUAL_WEB) {
+                                            loadVisualViaHk(uri.toString(), pushHistory = true)
+                                            return true
+                                        }
+                                        return false // keep inside hardened direct WebView
+                                    }
+
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): WebResourceResponse? {
+                                        if (latestMode != InAppBrowserMode.HK_VISUAL_WEB) return null
+                                        if (latestConfig.mode == BrowserProxyMode.DIRECT) return null
+                                        val req = request ?: return null
+                                        if (req.method.uppercase() != "GET") return null
+                                        val urlStr = req.url?.toString().orEmpty()
+                                        if (!WebFetchHelper.isSafeHttpUrl(urlStr)) return null
+                                        val accept = req.requestHeaders?.get("Accept") ?: "*/*"
+                                        val raw = WebFetchHelper.fetchRawResource(
+                                            targetUrl = urlStr,
+                                            config = latestConfig,
+                                            acceptHeader = accept
+                                        ) ?: return null
+                                        return WebResourceResponse(
+                                            raw.mimeType,
+                                            raw.charset,
+                                            raw.statusCode,
+                                            if (raw.statusCode in 200..299) "OK" else "Error",
+                                            mapOf("Access-Control-Allow-Origin" to "*"),
+                                            ByteArrayInputStream(raw.bytes)
+                                        )
                                     }
 
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         isLoading = true
-                                        if (!url.isNullOrBlank()) {
+                                        if (!url.isNullOrBlank() && url != "about:blank" && !url.startsWith("data:")) {
                                             currentUrl = url
                                             addressText = url
                                         }
@@ -436,7 +586,8 @@ fun InAppBrowserScreen(
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         isLoading = false
-                                        if (!url.isNullOrBlank()) {
+                                        loadProgress = 100
+                                        if (!url.isNullOrBlank() && url != "about:blank" && !url.startsWith("data:")) {
                                             currentUrl = url
                                             addressText = url
                                         }
@@ -447,7 +598,9 @@ fun InAppBrowserScreen(
                                 }
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                        loadProgress = newProgress
+                                        if (latestMode != InAppBrowserMode.HK_VISUAL_WEB || !proxyLoading) {
+                                            loadProgress = newProgress
+                                        }
                                     }
 
                                     override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -455,7 +608,11 @@ fun InAppBrowserScreen(
                                     }
                                 }
                                 webViewRef.value = this
-                                loadUrl(startUrl)
+                                if (latestMode == InAppBrowserMode.HK_VISUAL_WEB && latestConfig.mode != BrowserProxyMode.DIRECT) {
+                                    loadVisualViaHk(startUrl, pushHistory = true)
+                                } else {
+                                    loadUrl(startUrl)
+                                }
                             }
                         }
                     )

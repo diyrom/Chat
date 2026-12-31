@@ -10,6 +10,7 @@ import java.net.Proxy
 import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.io.ByteArrayOutputStream
 
 enum class BrowserProxyMode(val label: String, val description: String) {
     DIRECT("直连网络", "直接使用手机当前网络或系统 VPN"),
@@ -39,6 +40,14 @@ data class WebFetchResult(
     val errorMessage: String? = null
 )
 
+data class WebRawResource(
+    val bytes: ByteArray,
+    val mimeType: String,
+    val charset: String?,
+    val statusCode: Int,
+    val finalUrl: String
+)
+
 /**
  * Safe URL validator + multi-mode web page fetcher supporting direct access,
  * HTTP/SOCKS proxy (e.g., user's Hong Kong server), or an HTTPS remote fetch gateway.
@@ -46,8 +55,22 @@ data class WebFetchResult(
  */
 object WebFetchHelper {
 
-    private const val MAX_BODY_CHARS = 200_000
+    private const val MAX_BODY_CHARS = 250_000
     private const val MAX_READABLE_CHARS = 18_000
+    private const val MAX_RESOURCE_BYTES = 8 * 1024 * 1024 // 8 MB safety cap per subresource
+
+    @Volatile
+    private var cachedProxyKey: String = ""
+    @Volatile
+    private var cachedProxyClient: OkHttpClient? = null
+    private val sharedDirectClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     fun normalizeInputToUrl(raw: String): String {
         val trimmed = raw.trim()
@@ -207,12 +230,16 @@ object WebFetchHelper {
                 } else {
                     stripHtmlToReadableText(body).take(MAX_READABLE_CHARS)
                 }
+                val looksLikeHtml = contentType.contains("html") ||
+                    body.contains("<html", ignoreCase = true) ||
+                    body.contains("<!doctype", ignoreCase = true) ||
+                    body.contains("<body", ignoreCase = true)
                 WebFetchResult(
                     ok = true,
                     finalUrl = if (config.mode == BrowserProxyMode.REMOTE_GATEWAY) safeTarget else resp.request.url.toString(),
                     title = title,
                     readableText = readable.ifBlank { "（该页面未提取到可见正文，可能依赖动态脚本渲染）" },
-                    rawHtml = if (contentType.contains("html")) body else "",
+                    rawHtml = if (looksLikeHtml) body else "",
                     viaLabel = viaLabel
                 )
             }
@@ -251,6 +278,126 @@ object WebFetchHelper {
             .joinToString("\n")
     }
 
+    fun parseContentType(header: String?, urlFallback: String = ""): Pair<String, String?> {
+        val raw = header?.trim().orEmpty()
+        var mime = raw.substringBefore(";").trim().lowercase()
+        val charsetMatch = Regex("""charset\s*=\s*["']?([a-zA-Z0-9._-]+)""", RegexOption.IGNORE_CASE).find(raw)
+        val charset = charsetMatch?.groupValues?.getOrNull(1)?.trim()
+        if (mime.isBlank() || mime == "application/octet-stream") {
+            inferMimeFromUrl(urlFallback)?.let { mime = it }
+        }
+        if (mime.isBlank()) mime = "application/octet-stream"
+        return mime to charset
+    }
+
+    fun inferMimeFromUrl(url: String): String? {
+        val clean = url.substringBefore("?").substringBefore("#").lowercase()
+        return when {
+            clean.endsWith(".html") || clean.endsWith(".htm") -> "text/html"
+            clean.endsWith(".css") -> "text/css"
+            clean.endsWith(".js") || clean.endsWith(".mjs") -> "application/javascript"
+            clean.endsWith(".json") -> "application/json"
+            clean.endsWith(".svg") -> "image/svg+xml"
+            clean.endsWith(".png") -> "image/png"
+            clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "image/jpeg"
+            clean.endsWith(".gif") -> "image/gif"
+            clean.endsWith(".webp") -> "image/webp"
+            clean.endsWith(".ico") -> "image/x-icon"
+            clean.endsWith(".woff2") -> "font/woff2"
+            clean.endsWith(".woff") -> "font/woff"
+            clean.endsWith(".ttf") -> "font/ttf"
+            clean.endsWith(".xml") -> "application/xml"
+            else -> null
+        }
+    }
+
+    /**
+     * Fetches raw bytes (HTML, CSS, images, JS, fonts) synchronously for WebView.shouldInterceptRequest.
+     * Bearer token is sent ONLY to the user's configured Hong Kong gateway endpoint, never to target hosts.
+     */
+    fun fetchRawResource(
+        targetUrl: String,
+        config: WebFetchConfig,
+        acceptHeader: String = "*/*"
+    ): WebRawResource? {
+        if (!isSafeHttpUrl(targetUrl)) return null
+        val (requestUrl, client) = runCatching {
+            when (config.mode) {
+                BrowserProxyMode.DIRECT -> targetUrl to buildDirectClient()
+                BrowserProxyMode.HTTP_PROXY -> {
+                    if (config.proxyHost.trim().isEmpty() || config.proxyPort !in 1..65535) return null
+                    targetUrl to buildProxyClient(config)
+                }
+                BrowserProxyMode.REMOTE_GATEWAY -> {
+                    val gw = buildGatewayRequestUrl(config.gatewayUrl, targetUrl) ?: return null
+                    gw to buildDirectClient()
+                }
+            }
+        }.getOrNull() ?: return null
+
+        return runCatching {
+            val reqBuilder = Request.Builder()
+                .url(requestUrl)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) OmniChat/1.2")
+                .header("Accept", acceptHeader)
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            if (config.mode == BrowserProxyMode.REMOTE_GATEWAY && config.gatewayToken.isNotBlank()) {
+                reqBuilder.header("Authorization", "Bearer ${config.gatewayToken.trim()}")
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body ?: return@use null
+                val input = body.byteStream()
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_RESOURCE_BYTES) return@use null
+                    out.write(buf, 0, read)
+                }
+                val (mime, charset) = parseContentType(resp.header("Content-Type"), targetUrl)
+                WebRawResource(
+                    bytes = out.toByteArray(),
+                    mimeType = mime,
+                    charset = charset ?: if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json")) "UTF-8" else null,
+                    statusCode = resp.code,
+                    finalUrl = if (config.mode == BrowserProxyMode.REMOTE_GATEWAY) targetUrl else resp.request.url.toString()
+                )
+            }
+        }.getOrNull()
+    }
+
+    fun wrapPlainTextAsHtml(title: String, url: String, text: String): String {
+        fun esc(s: String) = s.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+        val bodyHtml = esc(text).replace("\n", "<br/>")
+        return """
+            <!doctype html>
+            <html lang="zh-CN">
+            <head>
+              <meta charset="utf-8"/>
+              <meta name="viewport" content="width=device-width,initial-scale=1"/>
+              <title>${esc(title)}</title>
+              <style>
+                body{font-family:system-ui,-apple-system,sans-serif;line-height:1.65;padding:16px;margin:0;color:#1f2937;background:#ffffff;word-break:break-word;}
+                .tip{font-size:12px;color:#4b5563;background:#f3f4f6;border-radius:10px;padding:10px 12px;margin-bottom:14px;}
+                .url{font-size:11px;color:#6b7280;margin-bottom:12px;}
+              </style>
+            </head>
+            <body>
+              <div class="tip">提示：你的香港服务器网关当前返回的是纯文本而非原始 HTML。如需完整网页排版与图片，请让 /fetch 接口原样透传目标网页 HTML 与 Content-Type（以及 CSS/图片资源）。</div>
+              <div class="url">${esc(url)}</div>
+              <div>$bodyHtml</div>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
     private fun decodeHtmlEntities(raw: String): String =
         raw.replace("&nbsp;", " ")
             .replace("&amp;", "&")
@@ -260,14 +407,12 @@ object WebFetchHelper {
             .replace("&#39;", "'")
             .replace("&apos;", "'")
 
-    private fun buildDirectClient(): OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private fun buildDirectClient(): OkHttpClient = sharedDirectClient
 
     private fun buildProxyClient(config: WebFetchConfig): OkHttpClient {
+        val key = "${config.proxyHost.trim()}|${config.proxyPort}|${config.proxyIsSocks}|${config.proxyUsername.trim()}|${config.proxyPassword.hashCode()}"
+        val existing = cachedProxyClient
+        if (existing != null && cachedProxyKey == key) return existing
         val proxyType = if (config.proxyIsSocks) Proxy.Type.SOCKS else Proxy.Type.HTTP
         val proxy = Proxy(proxyType, InetSocketAddress(config.proxyHost.trim(), config.proxyPort))
         val builder = OkHttpClient.Builder()
@@ -285,6 +430,9 @@ object WebFetchHelper {
                     .build()
             }
         }
-        return builder.build()
+        return builder.build().also {
+            cachedProxyKey = key
+            cachedProxyClient = it
+        }
     }
 }
