@@ -127,6 +127,7 @@ import com.example.ui.ComposerMode
 import com.example.ui.MainUiState
 import com.example.ui.components.AttachmentPickerSheet
 import com.example.ui.components.AttachmentPreviewDialog
+import com.example.browser.WebFetchConfig
 import com.example.ui.components.MarkdownMessageBody
 import com.example.ui.components.ModelSwitcherSheet
 import com.example.ui.components.PasteCodeDialog
@@ -211,7 +212,8 @@ fun ChatScreen(
     onSttLanguageChange: (VoiceLanguageMode) -> Unit,
     onStartLiveCall: (LiveCallMode) -> Unit,
     onShowToast: (String) -> Unit,
-    onOpenUrl: (String) -> Unit = {}
+    onOpenUrl: (String) -> Unit = {},
+    imageFetchConfig: WebFetchConfig = WebFetchConfig()
 ) {
     val context = LocalContext.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -767,6 +769,7 @@ fun ChatScreen(
                                         onDeleteVideo = onDeleteVideoTask,
                                         onOpenWorkspace = { onNavigate(AppScreen.WORKSPACE) },
                                         onOpenUrl = onOpenUrl,
+                                        imageFetchConfig = imageFetchConfig,
                                         onSpeakToggle = { onSpeakMessage(msg.id, displayText) },
                                         onRegenerate = { onRegenerateMessage(msg) },
                                         onDelete = { onDeleteMessage(msg.id) }
@@ -1454,6 +1457,7 @@ private fun AssistantMessageItem(
     onDeleteVideo: (String) -> Unit,
     onOpenWorkspace: () -> Unit,
     onOpenUrl: (String) -> Unit = {},
+    imageFetchConfig: WebFetchConfig = WebFetchConfig(),
     onSpeakToggle: () -> Unit,
     onRegenerate: () -> Unit,
     onDelete: () -> Unit
@@ -1538,7 +1542,11 @@ private fun AssistantMessageItem(
             }
         } else {
             SelectionContainer {
-                MarkdownMessageBody(content = displayText, onOpenUrl = onOpenUrl)
+                MarkdownMessageBody(
+                    content = displayText,
+                    onOpenUrl = onOpenUrl,
+                    imageFetchConfig = imageFetchConfig
+                )
             }
         }
 

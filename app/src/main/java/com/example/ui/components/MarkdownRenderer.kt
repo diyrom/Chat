@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.browser.WebFetchConfig
 import com.example.ui.theme.CodeBgDark
 import com.example.ui.theme.CodeHeaderDark
 import com.example.ui.theme.JetBrainsMono
@@ -276,7 +277,8 @@ fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
 fun MarkdownMessageBody(
     content: String,
     modifier: Modifier = Modifier,
-    onOpenUrl: (String) -> Unit = {}
+    onOpenUrl: (String) -> Unit = {},
+    imageFetchConfig: WebFetchConfig = WebFetchConfig()
 ) {
     val blocks = remember(content) { parseMarkdownBlocks(content) }
     Column(
@@ -354,7 +356,8 @@ fun MarkdownMessageBody(
                 }
                 is MdBlock.CardGroup -> RichCardStrip(
                     group = block.group,
-                    onOpenUrl = onOpenUrl
+                    onOpenUrl = onOpenUrl,
+                    imageFetchConfig = imageFetchConfig
                 )
                 is MdBlock.CardLoading -> RichCardLoadingPlaceholder(
                     label = block.label

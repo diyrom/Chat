@@ -45,7 +45,8 @@ object WebSearchHelper {
         "2025", "2026", "2027", "新闻", "热点", "动态", "消息",
         "价格", "多少钱", "售价", "汇率", "股价", "行情",
         "发布", "更新日志", "最新版本", "官网", "官方地址", "下载地址",
-        "什么时候出", "出了吗", "停服", "封号", "实时"
+        "什么时候出", "出了吗", "停服", "封号", "实时",
+        "电影", "新片", "热映", "上映", "票房", "豆瓣", "猫眼", "评分", "口碑", "值得去看", "值得看"
     )
 
     private val GREETINGS = setOf("你好", "您好", "嗨", "哈喽", "在吗", "谢谢", "好的", "可以", "嗯", "哦", "hi", "hello", "ok")
@@ -104,10 +105,12 @@ object WebSearchHelper {
             appendLine("- 聊天自动联网搜索：当前${searchState}；网络策略：${channel}。")
             appendLine("- 若下文附带 [联网检索结果] 或 [网页正文读取]，请直接基于真实内容作答并简短注明来源，切勿声称没有联网或没有外网权限。")
             appendLine("- 若用户想打开内置浏览器或访问某网站，请直接提示他说「打开内置浏览器」或「访问 域名/网址」，切勿否认 App 已具备此功能；若本轮未触发搜索或检索失败，请如实说明开关与通道状态。")
-            appendLine("- 当用户询问电影/剧集/商品/餐厅/地点/新闻/软件/网站推荐时，除了简洁文字总结外，请额外输出一个 ```omnicard 代码块（JSON，3~5 条），App 会自动在对话框内渲染为可点击跳转内置浏览器的卡片。格式示例：")
+            appendLine("- 当用户询问电影/剧集/商品/餐厅/地点/新闻/软件/网站推荐时：**不要**在卡片上方再重复列举一份冗长的 `1. 2. 3. 4.` 编号清单！只需先用 1~2 句简洁开场（结合用户偏好说明推荐逻辑），然后直接输出 ```omnicard JSON 代码块，App 会在正方形框内自动联网抓取海报/相关图片、显示评分与推荐指数，并在下方用简洁无图标签展示更多推荐。")
+            appendLine("- 若用户问「最近哪个电影更值得去看」等推荐题，请优先依据联网检索到的真实评分与口碑排序，并结合用户长期记忆中的兴趣偏好加权推荐（不要突兀提起与当前话题无关的记忆，如健康提醒）。")
+            appendLine("- ```omnicard 格式（items 放 3~4 条主推，电影的 rating 请填真实数字评分如 \"8.7\" 或 \"待映\"，不要填虚词如\"爆棚\"；recommendIndex 填百分比推荐指数如 \"94%\"；imageQuery 填最易搜到海报/图片的关键词；可选 more 放 2~4 条无图补充推荐）：")
             appendLine("```omnicard")
-            appendLine("{\"type\":\"movie\",\"items\":[{\"title\":\"片名\",\"tag\":\"类型 · 年份\",\"rating\":\"8.5\",\"desc\":\"一句看点\",\"url\":\"https://www.maoyan.com/query?kw=片名\",\"action\":\"去猫眼看评分\"}]}")
-            append("```（type 可选：movie / product / place / news / app / web；若检索结果里有真实 https 链接请优先填入 url）")
+            appendLine("{\"type\":\"movie\",\"items\":[{\"title\":\"片名\",\"tag\":\"类型 · 年份\",\"rating\":\"8.7\",\"recommendIndex\":\"94%\",\"desc\":\"结合用户偏好的一句看点\",\"imageQuery\":\"片名 电影海报\",\"url\":\"https://www.maoyan.com/query?kw=片名\",\"action\":\"去猫眼看评分\"}],\"more\":[{\"title\":\"其他推荐片名\",\"tag\":\"评分/类型\",\"rating\":\"8.1\",\"url\":\"https://www.maoyan.com/query?kw=其他推荐片名\"}]}")
+            append("```（type 可选：movie / product / place / news / app / web；若检索结果里有真实 https 链接请优先填入 url，有真实海报图也可填入 image）")
         }.trim()
     }
 
@@ -138,7 +141,12 @@ object WebSearchHelper {
                 break
             }
         }
-        return q.ifBlank { rawPrompt.trim() }.take(96)
+        val base = q.ifBlank { rawPrompt.trim() }
+        val isMovieRec = (base.contains("电影") || base.contains("新片")) &&
+            (base.contains("推荐") || base.contains("好看") || base.contains("值得")) &&
+            !base.contains("评分") && !base.contains("豆瓣") && !base.contains("猫眼")
+        val enriched = if (isMovieRec) "$base 评分 口碑 豆瓣 猫眼" else base
+        return enriched.take(96)
     }
 
     fun deriveGatewaySearchUrl(gatewayUrl: String, query: String): String? {

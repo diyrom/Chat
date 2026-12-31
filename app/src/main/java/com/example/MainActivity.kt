@@ -123,7 +123,8 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onSttLanguageChange = viewModel::updateSttLanguageMode,
                         onStartLiveCall = viewModel::startLiveCall,
                         onShowToast = viewModel::showToast,
-                        onOpenUrl = viewModel::openInAppBrowser
+                        onOpenUrl = viewModel::openInAppBrowser,
+                        imageFetchConfig = viewModel.buildWebFetchConfig()
                     )
 
                     AppScreen.PROVIDERS -> ProvidersScreen(
