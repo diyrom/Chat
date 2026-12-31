@@ -27,7 +27,6 @@ sealed class AppCommand {
     data class SetSystemPrompt(val prompt: String) : AppCommand()
     data class SetTheme(val mode: ThemeMode) : AppCommand()
     data class SetRecheckHours(val hours: Int) : AppCommand()
-    data class OpenBrowser(val url: String? = null) : AppCommand()
     data class SetAutoWebSearch(val enabled: Boolean) : AppCommand()
     data object QueryWebCapabilityStatus : AppCommand()
 }
@@ -167,10 +166,7 @@ object AppControlAgent {
             }
         }
 
-        // 4. Open built-in browser (with optional safe http/https URL or domain)
-        detectOpenBrowserCommand(text, cmdLower)?.let { return it }
-
-        // 5. App preference toggles & settings
+        // 4. App preference toggles & settings
         return parsePreferenceCommand(cmdLower)
     }
 
@@ -383,10 +379,10 @@ object AppControlAgent {
     }
 
     private fun isWebCapabilityQuestion(lower: String): Boolean {
-        val mentionsWebOrBrowser = listOf(
-            "外网", "联网", "上网", "实时访问", "实时搜索", "实时联网", "内置浏览器", "自带浏览器"
+        val mentionsWeb = listOf(
+            "外网", "联网", "上网", "实时访问", "实时搜索", "实时联网", "浏览器"
         ).any { lower.contains(it) }
-        if (!mentionsWebOrBrowser) return false
+        if (!mentionsWeb) return false
         // Exclude actual search tasks like "联网搜索今天的金价" or "帮我上网查一下"
         val isSearchAction = listOf("查一下", "搜一下", "搜索一下", "帮我查", "帮我搜", "查查", "搜搜").any {
             lower.contains(it)
@@ -400,46 +396,13 @@ object AppControlAgent {
             "权限", "有没有", "有吗", "能吗", "可以吗", "能不能", "可不可以", "支持吗",
             "是否", "具备", "没有这个功能", "无法实现", "怎么联网", "联网了吗", "访问外网了"
         ).any { lower.contains(it) } ||
-            ((lower.contains("外网") || lower.contains("内置浏览器")) && (lower.contains("吗") || lower.contains("没") || lower.contains("了")))
+            ((lower.contains("外网") || lower.contains("浏览器")) && (lower.contains("吗") || lower.contains("没") || lower.contains("了")))
         return asksCapability
-    }
-
-    private fun detectOpenBrowserCommand(original: String, lower: String): AppCommand.OpenBrowser? {
-        // Guard against complaints/questions or closing commands
-        if (listOf("关闭", "关掉", "退出", "设置", "配置", "刚才", "为什么", "怎么", "说没", "没权限").any { lower.contains(it) }) {
-            return null
-        }
-        val explicitUrl = extractSafeUrlOrDomain(original)
-        val mentionsBrowser = lower.contains("浏览器")
-        val openVerbs = listOf("打开", "开启", "进入", "启动", "跳到", "跳转", "去", "用")
-        val visitVerbs = listOf("访问", "浏览", "打开", "进入", "去")
-
-        if (mentionsBrowser && openVerbs.any { lower.contains(it) }) {
-            return AppCommand.OpenBrowser(url = explicitUrl)
-        }
-        if (explicitUrl != null && visitVerbs.any { lower.contains(it) } &&
-            !lower.contains("总结") && !lower.contains("分析") && !lower.contains("翻译") && !lower.contains("读取")
-        ) {
-            return AppCommand.OpenBrowser(url = explicitUrl)
-        }
-        return null
-    }
-
-    fun extractSafeUrlOrDomain(raw: String): String? {
-        URL_IN_TEXT_REGEX.find(raw)?.value?.trimEnd('.', ',', ';', ':', ')', ']', '}')?.let { return it }
-        DOMAIN_IN_TEXT_REGEX.find(raw)?.groupValues?.getOrNull(1)?.let { dom ->
-            val lower = dom.lowercase()
-            // Avoid mistaking file names like "app.kt" or "model.onnx" for websites
-            if (!lower.endsWith(".kt") && !lower.endsWith(".onnx") && !lower.endsWith(".apk")) {
-                return "https://$dom"
-            }
-        }
-        return null
     }
 
     const val SUPPORTED_COMMANDS_SUMMARY: String = """我已具备本地自控权限，你可以直接在**对话框或语音通话**里对我说：
 
-• **内置浏览器与联网**：「打开内置浏览器」「用内置浏览器访问 github.com」「开启/关闭聊天自动联网搜索」「你现在有没有外网权限」
+• **智能联网检索**：「开启/关闭聊天自动联网搜索」「你现在有没有外网权限」（国内优先手机直连，国际站点自动回退香港服务器）
 • **全量模型检测与解析**：「检测所有模型」「帮我看看哪个模型能做视频」「解析所有模型的用途」「看看我有哪些可用模型」
 • **模型屏蔽/恢复**：「把 gemini 3.0 以下的模型全部禁用」「以后不要用 gemini-2.0-flash」「恢复 gemini」「把小黑屋所有模型放出来」「看看哪些模型被禁用了」
 • **路由与输出**：「打开/关闭万阳路由」「打开/关闭流式输出」「显示/隐藏思考过程」

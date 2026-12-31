@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.padding
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import com.example.browser.WebFetchHelper
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -41,7 +44,6 @@ import com.example.ui.AppScreen
 import com.example.ui.OmniChatViewModel
 import com.example.ui.components.YuyiSplashOverlay
 import com.example.ui.screens.ChatScreen
-import com.example.ui.screens.InAppBrowserScreen
 import com.example.ui.screens.LiveCallOverlay
 import com.example.ui.screens.ProvidersScreen
 import com.example.ui.screens.SettingsScreen
@@ -123,7 +125,17 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onSttLanguageChange = viewModel::updateSttLanguageMode,
                         onStartLiveCall = viewModel::startLiveCall,
                         onShowToast = viewModel::showToast,
-                        onOpenUrl = viewModel::openInAppBrowser,
+                        onOpenUrl = { rawUrl ->
+                            if (WebFetchHelper.isSafeHttpUrl(rawUrl)) {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)))
+                                }.onFailure {
+                                    viewModel.showToast("未找到系统浏览器")
+                                }
+                            } else {
+                                viewModel.showToast("仅支持打开 http/https 安全链接")
+                            }
+                        },
                         imageFetchConfig = viewModel.buildWebFetchConfig()
                     )
 
@@ -157,15 +169,6 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         onPruneKeepLatest = viewModel::pruneKeepLatestFiles,
                         onKeepLatestConversations = viewModel::keepLatestConversations,
                         onClearTtsCache = viewModel::clearTtsCache
-                    )
-
-                    AppScreen.BROWSER -> InAppBrowserScreen(
-                        fetchConfig = viewModel.buildWebFetchConfig(),
-                        initialUrl = state.browserInitialUrl,
-                        onBack = { viewModel.navigateTo(AppScreen.CHAT) },
-                        onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
-                        onSummarizePageInChat = viewModel::summarizeWebPageInChat,
-                        onShowToast = viewModel::showToast
                     )
 
                     AppScreen.SETTINGS -> SettingsScreen(
@@ -213,7 +216,6 @@ fun OmniChatRoot(viewModel: OmniChatViewModel = viewModel()) {
                         browserTestMessage = state.browserTestMessage,
                         onSaveBrowserProxyConfig = viewModel::saveBrowserProxyConfig,
                         onTestBrowserProxy = { viewModel.testBrowserProxyConnection() },
-                        onOpenBrowser = { viewModel.navigateTo(AppScreen.BROWSER) },
                         onAutoWebSearchChange = viewModel::updateAutoWebSearchEnabled,
                         onSaveCustomHotwords = viewModel::updateCustomSttHotwords,
                         longTermMemories = state.longTermMemories,

@@ -96,7 +96,6 @@ enum class AppScreen {
     PROVIDERS,
     VIDEO_STUDIO,
     WORKSPACE,
-    BROWSER,
     SETTINGS
 }
 
@@ -139,7 +138,6 @@ data class MainUiState(
     val browserTestMessage: String = "",
     val browserHasProxyPassword: Boolean = false,
     val browserHasGatewayToken: Boolean = false,
-    val browserInitialUrl: String? = null,
     val toastMessage: String? = null
 ) {
     val isStreaming: Boolean
@@ -307,24 +305,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun navigateTo(screen: AppScreen) {
-        _uiState.update {
-            it.copy(
-                currentScreen = screen,
-                browserInitialUrl = if (screen == AppScreen.BROWSER) null else it.browserInitialUrl
-            )
-        }
-    }
-
-    fun openInAppBrowser(url: String? = null) {
-        val safeUrl = url?.trim()?.takeIf { it.isNotBlank() }?.let {
-            WebFetchHelper.normalizeInputToUrl(it)
-        }
-        _uiState.update {
-            it.copy(
-                browserInitialUrl = safeUrl,
-                currentScreen = AppScreen.BROWSER
-            )
-        }
+        _uiState.update { it.copy(currentScreen = screen) }
     }
 
     fun setComposerMode(mode: ComposerMode) {
@@ -1352,7 +1333,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         webSearchTraceLine = "已自动读取网页「$pageTitle」（${pageRes.viaLabel}）"
                     } else {
                         val reason = pageRes.errorMessage ?: "未能提取正文"
-                        webSearchContext = "[网页正文读取失败] 已尝试读取 $directPageUrl（通道：${pageRes.viaLabel}），失败原因：$reason。请如实告知用户原因，并建议可在内置浏览器中打开该链接或配置香港服务器网关。"
+                        webSearchContext = "[网页正文读取失败] 已尝试读取 $directPageUrl（通道：${pageRes.viaLabel}），失败原因：$reason。请如实告知用户原因，并建议检查「偏好设置 → 联网检索与香港服务器代理」或在系统浏览器中打开该链接。"
                         webSearchTraceLine = "尝试读取网页失败（${pageRes.viaLabel}）：$reason"
                     }
                 } else if (prefs.autoWebSearchEnabled &&
@@ -1365,7 +1346,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                         webSearchTraceLine = "已自动联网检索「${searchRes.query}」· ${searchRes.hits.size} 条结果（${searchRes.viaLabel}）"
                     } else {
                         val reason = searchRes.errorMessage ?: "当前网络通道未返回结果"
-                        webSearchContext = "[联网检索未返回结果] 已尝试检索「${searchRes.query}」（通道：${searchRes.viaLabel}），原因：$reason。请如实告诉用户本次检索失败的原因，并建议在「偏好设置 → 内置浏览器与香港服务器代理」配置或测试香港网关，切勿声称 App 没有联网功能。"
+                        webSearchContext = "[联网检索未返回结果] 已尝试检索「${searchRes.query}」（通道：${searchRes.viaLabel}），原因：$reason。请如实告诉用户本次检索失败的原因，并建议在「偏好设置 → 联网检索与香港服务器代理」配置或测试香港网关，切勿声称 App 没有联网功能。"
                         webSearchTraceLine = "已尝试联网检索「${searchRes.query}」，但未拿到结果（${searchRes.viaLabel}）"
                     }
                 }
@@ -2451,15 +2432,6 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 val label = RecheckInterval.fromHours(command.hours).label
                 "已将小黑屋自动复检周期设为「$label」（手动禁用的模型不会自动复检）。"
             }
-            is AppCommand.OpenBrowser -> {
-                openInAppBrowser(command.url)
-                val targetLabel = command.url?.let { WebFetchHelper.normalizeInputToUrl(it) }
-                if (targetLabel != null) {
-                    "已为你打开 **App 内置浏览器** 并前往：`$targetLabel`\n\n如需让 AI 总结该网页，点击浏览器里的「让 AI 总结此页」即可。"
-                } else {
-                    "已为你打开 **App 内置浏览器**。你可以直接输入网址，或点「让 AI 总结此页」把网页正文发回聊天里分析。"
-                }
-            }
             is AppCommand.SetAutoWebSearch -> {
                 updateAutoWebSearchEnabled(command.enabled)
                 if (command.enabled) {
@@ -2734,19 +2706,6 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(browserTesting = false, browserTestMessage = msg) }
             showToast(if (res.ok) "代理通道测试通过" else "测试失败，请查看提示")
         }
-    }
-
-    fun summarizeWebPageInChat(title: String, url: String, extractedText: String) {
-        val snippet = extractedText.trim().take(10_000)
-        val prompt = buildString {
-            appendLine("请仔细阅读以下网页正文，先用 3 条要点总结核心内容，再给出实用结论或关键数据：")
-            appendLine("标题：$title")
-            appendLine("网址：$url")
-            appendLine("---")
-            append(snippet)
-        }
-        navigateTo(AppScreen.CHAT)
-        sendMessage(prompt)
     }
 
     fun updateSherpaDownloadConfig(source: SherpaDownloadSource, customUrl: String) {

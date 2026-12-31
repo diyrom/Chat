@@ -77,22 +77,20 @@ object WebSearchHelper {
         val searchState = if (autoWebSearchEnabled) "**已开启**" else "**已关闭**"
         val setupTip = when {
             config.mode == BrowserProxyMode.DIRECT ->
-                "\n• 当前聊天联网已默认优先使用手机终端本地网络；如需外网备用通道，可前往「偏好设置 → 内置浏览器与香港服务器代理」配置香港网关或代理。"
+                "\n• 当前联网抓取优先使用手机终端本地网络；如需抓取国际网站，可前往「偏好设置 → 联网检索与香港服务器代理」配置香港网关或代理作为自动回退。"
             config.mode == BrowserProxyMode.REMOTE_GATEWAY && !WebFetchHelper.isSafeHttpUrl(config.gatewayUrl) ->
-                "\n• 当前选择了「香港服务器网页网关」作为备用，但还没填有效地址，请前往「偏好设置 → 内置浏览器与香港服务器代理」补全。"
+                "\n• 当前选择了「香港服务器网页网关」作为国际站备用，但还没填有效地址，请前往「偏好设置 → 联网检索与香港服务器代理」补全。"
             config.mode == BrowserProxyMode.HTTP_PROXY && config.proxyHost.isBlank() ->
-                "\n• 当前选择了「HTTP / SOCKS 代理」作为备用，但还没填服务器地址，请前往「偏好设置 → 内置浏览器与香港服务器代理」补全。"
+                "\n• 当前选择了「HTTP / SOCKS 代理」作为国际站备用，但还没填服务器地址，请前往「偏好设置 → 联网检索与香港服务器代理」补全。"
             else -> ""
         }
         return buildString {
-            appendLine("有的，当前 **OmniChat** 已真实集成以下能力：")
+            appendLine("有的，当前 **OmniChat** 已精简移除内置浏览器以降低内存占用，保留了完整的智能联网能力：")
             appendLine()
-            appendLine("• **内置浏览器**：**已内置可用**（支持网页浏览、香港节点正文读取、一键让 AI 总结当前页面）。直接对我说「打开内置浏览器」或「用内置浏览器访问 github.com」就会立即打开。")
-            appendLine("• **聊天自动联网搜索**：$searchState（遇到最新消息、价格、查一下、或粘贴网页链接时自动触发；也可直接说「开启/关闭聊天自动联网搜索」）。")
-            appendLine("• **当前网络策略**：$channel")
+            appendLine("• **聊天自动联网搜索**：$searchState（遇到最新消息、电影评分、价格、查一下或网页链接时自动触发；也可直接说「开启/关闭聊天自动联网搜索」）。")
+            appendLine("• **智能网络策略**：$channel（国内内容优先手机本地直连，国际站点直连失败自动回退香港服务器抓取）。")
+            appendLine("• **外链打开方式**：对话中推荐卡片的详情链接会直接调用系统浏览器打开，不额外占用 App 内存。")
             if (setupTip.isNotBlank()) appendLine(setupTip.trimStart('\n'))
-            appendLine()
-            append("说明：云端大模型本身没有直连手机界面的能力，打开浏览器、自动联网搜索和读取网页都是由 App 本机代劳并把实时结果交给模型总结的。")
         }.trim()
     }
 
@@ -101,10 +99,10 @@ object WebSearchHelper {
         val searchState = if (autoWebSearchEnabled) "已开启" else "已关闭"
         return buildString {
             appendLine("[OmniChat 运行时能力状态]")
-            appendLine("- App 已内置浏览器（支持直接打开网页、香港节点读取正文并总结）。")
-            appendLine("- 聊天自动联网搜索：当前${searchState}；网络策略：${channel}。")
+            appendLine("- App 已移除内置 WebView 浏览器以节省内存；如需打开网页链接，推荐卡片会直接调用系统浏览器打开。")
+            appendLine("- 聊天自动联网搜索与网页正文抓取：当前${searchState}；智能网络策略：${channel}（优先手机本地网络抓取国内/直连内容，失败自动回退香港服务器抓取国际站）。")
             appendLine("- 若下文附带 [联网检索结果] 或 [网页正文读取]，请直接基于真实内容作答并简短注明来源，切勿声称没有联网或没有外网权限。")
-            appendLine("- 若用户想打开内置浏览器或访问某网站，请直接提示他说「打开内置浏览器」或「访问 域名/网址」，切勿否认 App 已具备此功能；若本轮未触发搜索或检索失败，请如实说明开关与通道状态。")
+            appendLine("- 若用户要求在 App 内浏览网页，请如实说明已移除内置浏览器以优化内存，建议直接粘贴链接让 AI 抓取总结，或在系统浏览器中打开。")
             appendLine("- 当用户询问电影/剧集/商品/餐厅/地点/新闻/软件/网站推荐时：**不要**在卡片上方再重复列举一份冗长的 `1. 2. 3. 4.` 编号清单！只需先用 1~2 句简洁开场（结合用户偏好说明推荐逻辑），然后直接输出 ```omnicard JSON 代码块，App 会在正方形框内自动联网抓取海报/相关图片、显示评分与推荐指数，并在下方用简洁无图标签展示更多推荐。")
             appendLine("- 若用户问「最近哪个电影更值得去看」等推荐题，请优先依据联网检索到的真实评分与口碑排序，并结合用户长期记忆中的兴趣偏好加权推荐（不要突兀提起与当前话题无关的记忆，如健康提醒）。")
             appendLine("- ```omnicard 格式（items 放 3~4 条主推，电影的 rating 请填真实数字评分如 \"8.7\" 或 \"待映\"，不要填虚词如\"爆棚\"；recommendIndex 填百分比推荐指数如 \"94%\"；imageQuery 填最易搜到海报/图片的关键词；可选 more 放 2~4 条无图补充推荐）：")

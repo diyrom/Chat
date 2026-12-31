@@ -15,7 +15,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Visibility
@@ -70,7 +69,6 @@ fun BrowserProxySettingsCard(
         homeUrl: String
     ) -> Unit,
     onTestConnection: () -> Unit,
-    onOpenBrowser: () -> Unit,
     onAutoWebSearchChange: (Boolean) -> Unit = {}
 ) {
     var mode by remember(preferences.browserProxyMode) { mutableStateOf(preferences.browserProxyMode) }
@@ -83,7 +81,6 @@ fun BrowserProxySettingsCard(
     var gatewayUrl by remember(preferences.browserGatewayUrl) { mutableStateOf(preferences.browserGatewayUrl) }
     var gatewayToken by remember { mutableStateOf("") }
     var showGatewayToken by remember { mutableStateOf(false) }
-    var homeUrl by remember(preferences.browserHomeUrl) { mutableStateOf(preferences.browserHomeUrl) }
     var showGuide by remember { mutableStateOf(false) }
 
     Surface(
@@ -106,14 +103,14 @@ fun BrowserProxySettingsCard(
                     tint = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "内置浏览器与香港服务器代理",
+                    text = "联网检索与香港服务器代理",
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f)
                 )
             }
 
             Text(
-                text = "可在应用内直接浏览网页并一键「让 AI 总结此页」。如需借助你的香港服务器访问外网，推荐配置「HTTP/SOCKS 代理」或「香港服务器网页网关」（密码与令牌均经 Keystore 加密存储）。",
+                text = "已移除内置浏览器以节省内存。智能路由抓取国内内容时优先走手机本地网络，访问国际站点失败时自动回退此处配置的香港网关或代理（密码与令牌均经 Keystore 加密存储）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -125,7 +122,7 @@ fun BrowserProxySettingsCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("聊天自动联网搜索", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "遇到最新消息、价格、查一下等问题时自动检索（优先走香港服务器网关，单接口 /fetch 即可联动搜索）",
+                        text = "遇到最新消息、电影评分、价格、查一下或网页链接时自动检索并抓取摘要",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -150,16 +147,6 @@ fun BrowserProxySettingsCard(
                     )
                 }
             }
-
-            OutlinedTextField(
-                value = homeUrl,
-                onValueChange = { homeUrl = it },
-                label = { Text("默认首页地址") },
-                placeholder = { Text("https://www.bing.com") },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
-                modifier = Modifier.fillMaxWidth()
-            )
 
             AnimatedVisibility(visible = mode == BrowserProxyMode.HTTP_PROXY) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -280,7 +267,7 @@ fun BrowserProxySettingsCard(
                             proxyPass,
                             gatewayUrl,
                             gatewayToken,
-                            homeUrl
+                            preferences.browserHomeUrl
                         )
                         proxyPass = ""
                         gatewayToken = ""
@@ -306,17 +293,6 @@ fun BrowserProxySettingsCard(
                 }
             }
 
-            OutlinedButton(
-                onClick = onOpenBrowser,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_open_browser_button")
-            ) {
-                Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("打开内置浏览器")
-            }
-
             TextButton(
                 onClick = { showGuide = !showGuide },
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
@@ -325,8 +301,8 @@ fun BrowserProxySettingsCard(
             }
             AnimatedVisibility(visible = showGuide) {
                 Text(
-                    text = "• 网关模式最稳定：在你香港服务器上部署一个仅接受 GET ?url=<目标网址> 的 HTTPS 接口（验证 Authorization: Bearer Token，并仅允许公网 http/https 目标地址），返回 HTML 或纯文本即可。\n" +
-                        "• 完整 JS 动态网页：受 Android 系统限制，内置 WebView 无法直接挂载自定义账号密码代理；如需完整浏览动态外网，请在手机系统开启 VPN，或在内置浏览器中切换为「香港节点读取」查看正文并让 AI 总结。",
+                    text = "• 网关模式最稳定：在你香港服务器上部署一个接受 GET ?url=<目标网址> 的 HTTPS 接口（验证 Authorization: Bearer Token，仅允许公网 http/https 目标地址），返回 HTML 或纯文本即可。\n" +
+                        "• 网络智能调度：国内站与海报图优先走手机本地直连；直连失败的国际站点会自动回退香港网关/代理抓取摘要。对话中的外链卡片会直接调用系统浏览器打开，不额外占用 App 内存。",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

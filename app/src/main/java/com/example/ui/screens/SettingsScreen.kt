@@ -150,7 +150,6 @@ fun SettingsScreen(
         homeUrl: String
     ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     onTestBrowserProxy: () -> Unit = {},
-    onOpenBrowser: () -> Unit = {},
     onAutoWebSearchChange: (Boolean) -> Unit = {},
     onSaveCustomHotwords: (String) -> Unit = {},
     longTermMemories: List<MemoryEntry> = emptyList(),
@@ -682,7 +681,6 @@ fun SettingsScreen(
                     testMessage = browserTestMessage,
                     onSave = onSaveBrowserProxyConfig,
                     onTestConnection = onTestBrowserProxy,
-                    onOpenBrowser = onOpenBrowser,
                     onAutoWebSearchChange = onAutoWebSearchChange
                 )
             }

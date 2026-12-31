@@ -110,7 +110,8 @@ class WebSearchHelperTest {
             gatewayUrl = "https://hk.example.com/fetch"
         )
         val report = WebSearchHelper.buildCapabilityStatusReport(autoWebSearchEnabled = true, config = gwCfg)
-        assertTrue(report.contains("已内置可用"))
+        assertTrue(report.contains("已精简移除内置浏览器"))
+        assertTrue(report.contains("系统浏览器"))
         assertTrue(report.contains("已开启"))
         assertTrue(report.contains("优先手机本地直连"))
         assertTrue(report.contains("香港服务器网页网关"))

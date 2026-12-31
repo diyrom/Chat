@@ -641,16 +641,6 @@ fun ChatScreen(
                         modifier = Modifier.testTag("drawer_workspace_item")
                     )
                     NavigationDrawerItem(
-                        icon = { Icon(Icons.Rounded.Language, contentDescription = null) },
-                        label = { Text("内置浏览器 · 香港代理") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigate(AppScreen.BROWSER)
-                        },
-                        modifier = Modifier.testTag("drawer_browser_item")
-                    )
-                    NavigationDrawerItem(
                         icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                         label = { Text("偏好设置") },
                         selected = false,
@@ -891,7 +881,6 @@ fun ChatScreen(
                     onMicClick = { onMicClick() },
                     onVoiceCallClick = { onLaunchLiveCall(LiveCallMode.VOICE_CALL) },
                     onVideoCallClick = { onLaunchLiveCall(LiveCallMode.VIDEO_CALL) },
-                    onBrowserClick = { onNavigate(AppScreen.BROWSER) },
                     onSendClick = {
                         if (voiceState.isListening) voiceController.stop()
                         val toSend = inputText
@@ -1886,7 +1875,6 @@ private fun ChatComposerBar(
     onMicClick: () -> Unit,
     onVoiceCallClick: () -> Unit,
     onVideoCallClick: () -> Unit,
-    onBrowserClick: () -> Unit = {},
     onSendClick: () -> Unit,
     onStopClick: () -> Unit
 ) {
@@ -2004,15 +1992,6 @@ private fun ChatComposerBar(
                         Icon(Icons.Rounded.Videocam, contentDescription = null, modifier = Modifier.size(15.dp))
                     },
                     modifier = Modifier.testTag("mode_video_call_chip")
-                )
-                FilterChip(
-                    selected = false,
-                    onClick = onBrowserClick,
-                    label = { Text("网页") },
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(15.dp))
-                    },
-                    modifier = Modifier.testTag("mode_browser_chip")
                 )
             }
 

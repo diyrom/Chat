@@ -261,26 +261,9 @@ class AppControlAndAutoDisableTest {
     }
 
     @Test
-    fun parsesBrowserAndWebCapabilityCommands() {
-        assertEquals(
-            AppCommand.OpenBrowser(null),
-            AppControlAgent.detectCommand("打开App内置的浏览器")
-        )
-        assertEquals(
-            AppCommand.OpenBrowser("https://github.com"),
-            AppControlAgent.detectCommand("用内置浏览器访问 github.com")
-        )
-        assertEquals(
-            AppCommand.OpenBrowser("https://example.com/news"),
-            AppControlAgent.detectCommand("打开 https://example.com/news")
-        )
-        assertEquals(
-            AppCommand.OpenBrowser(null),
-            AppControlAgent.detectCommand("打开内置浏览器访问网站")
-        )
-        // Dangerous schemes must never be extracted as browser URLs
-        assertNull(AppControlAgent.extractSafeUrlOrDomain("javascript:alert(1)"))
-        assertNull(AppControlAgent.extractSafeUrlOrDomain("file:///etc/passwd"))
+    fun parsesWebCapabilityCommandsWithoutBuiltInBrowser() {
+        // Built-in browser command has been intentionally removed to save memory
+        assertNull(AppControlAgent.detectCommand("打开App内置的浏览器"))
         // Auto web search toggle
         assertEquals(
             AppCommand.SetAutoWebSearch(true),
@@ -299,7 +282,7 @@ class AppControlAndAutoDisableTest {
             AppCommand.QueryWebCapabilityStatus,
             AppControlAgent.detectCommand("这个App有没有内置浏览器？")
         )
-        // Normal search tasks and complaints must NOT be intercepted as capability reports or forced opens
+        // Normal search tasks and complaints must NOT be intercepted as capability reports
         assertNull(AppControlAgent.detectCommand("联网搜索最新AI新闻"))
         assertNull(AppControlAgent.detectCommand("帮我查一下今天黄金价格"))
         assertNull(AppControlAgent.detectCommand("我让你打开App内置的浏览器，你怎么说没权限"))

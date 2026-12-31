@@ -149,22 +149,4 @@ class RichCardParserTest {
         val finishedBlocks = parseMarkdownBlocks(finishedMd)
         assertTrue(finishedBlocks.any { it is MdBlock.CardGroup })
     }
-
-    @Test
-    fun detectsHeavySpaFallbackForXAndJsShell() {
-        val xReason = WebFetchHelper.detectHeavySpaFallbackReason(
-            url = "https://x.com/home",
-            rawHtml = "<html><body><script src='app.js'></script>JavaScript is not available.</body></html>",
-            readableText = "JavaScript is not available."
-        )
-        assertNotNull(xReason)
-        assertTrue(xReason!!.contains("x.com"))
-
-        val normalReason = WebFetchHelper.detectHeavySpaFallbackReason(
-            url = "https://news.ycombinator.com",
-            rawHtml = "<html><body><p>Lots of readable stories here...</p></body></html>",
-            readableText = "Lots of readable stories here. ".repeat(10)
-        )
-        assertNull(normalReason)
-    }
 }
