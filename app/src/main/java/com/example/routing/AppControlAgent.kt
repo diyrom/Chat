@@ -392,11 +392,15 @@ object AppControlAgent {
         val isToggleAction = (lower.contains("开启") || lower.contains("打开") || lower.contains("关闭") || lower.contains("关掉") || lower.contains("停用")) &&
             !lower.contains("吗") && !lower.contains("有没有") && !lower.contains("能不能") && !lower.contains("可不可以")
         if (isToggleAction) return false
+        val refersToSelf = listOf("你", "app", "软件", "内置", "omnichat", "万阳", "这个", "当前").any {
+            lower.contains(it)
+        }
         val asksCapability = listOf(
-            "权限", "有没有", "有吗", "能吗", "可以吗", "能不能", "可不可以", "支持吗",
+            "权限", "有没有", "有吗", "能不能", "可不可以", "支持吗",
             "是否", "具备", "没有这个功能", "无法实现", "怎么联网", "联网了吗", "访问外网了"
         ).any { lower.contains(it) } ||
-            ((lower.contains("外网") || lower.contains("浏览器")) && (lower.contains("吗") || lower.contains("没") || lower.contains("了")))
+            (refersToSelf && (lower.contains("能吗") || lower.contains("可以吗")) && (lower.contains("外网") || lower.contains("联网") || lower.contains("浏览器"))) ||
+            (refersToSelf && (lower.contains("外网") || lower.contains("浏览器")) && (lower.contains("吗") || lower.contains("没") || lower.contains("有")))
         return asksCapability
     }
 

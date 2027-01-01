@@ -813,9 +813,11 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
         if (prompt.isEmpty() && attachments.isEmpty()) return
         if (state.isStreaming) return
 
-        // Intercept natural-language cleanup, 万阳 identity, and live weather requests locally
+        // Intercept pure single-intent cleanup, memory, control, identity, and weather requests locally.
+        // Never hijack multi-part/mixed-topic messages and drop the user's remaining questions.
         if (attachments.isEmpty()) {
-            val cleanupPlan = ChatCleanupAgent.detectCleanupIntent(prompt)
+            val isMultiPart = WeatherAssistant.hasAdditionalTopic(prompt)
+            val cleanupPlan = if (!isMultiPart) ChatCleanupAgent.detectCleanupIntent(prompt) else null
             if (cleanupPlan != null) {
                 proposeCleanupPlan(cleanupPlan)
                 return
@@ -828,7 +830,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 )
                 return
             }
-            if (LongTermMemoryManager.isMemoryQuery(prompt)) {
+            if (!isMultiPart && LongTermMemoryManager.isMemoryQuery(prompt)) {
                 replyLocallyAsWanyang(prompt, memoryManager.buildChatSummaryReport(), autoSpeak = false)
                 return
             }
@@ -836,23 +838,27 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
             if (explicitRemember != null) {
                 val saved = memoryManager.learnFromUserMessage(prompt)
                 val note = saved.firstOrNull()?.content ?: explicitRemember
-                replyLocallyAsWanyang(
-                    prompt,
-                    "好的，我已将这条内容存入**长期记忆库（已锁定保护）**：\n\n> $note\n\n以后不管你新开对话框、切换模型还是删除所有聊天记录，我都会记得。",
-                    autoSpeak = false
-                )
-                return
+                if (!isMultiPart) {
+                    replyLocallyAsWanyang(
+                        prompt,
+                        "好的，我已将这条内容存入**长期记忆库（已锁定保护）**：\n\n> $note\n\n以后不管你新开对话框、切换模型还是删除所有聊天记录，我都会记得。",
+                        autoSpeak = false
+                    )
+                    return
+                } else {
+                    showToast("已存入长期记忆，正继续完整回答你的全部问题")
+                }
             }
             val appCommand = AppControlAgent.detectCommand(prompt)
-            if (appCommand != null) {
+            if (appCommand != null && (!isMultiPart || appCommand is AppCommand.SetSystemPrompt)) {
                 executeAppCommand(prompt, appCommand)
                 return
             }
-            if (WanyangIdentity.isIdentityQuestion(prompt)) {
+            if (!isMultiPart && WanyangIdentity.isIdentityQuestion(prompt)) {
                 replyLocallyAsWanyang(prompt, WanyangIdentity.buildReply(), autoSpeak = false)
                 return
             }
-            val weatherIntent = WeatherAssistant.detectWeatherIntent(prompt)
+            val weatherIntent = if (!isMultiPart) WeatherAssistant.detectWeatherIntent(prompt) else null
             if (weatherIntent != null) {
                 handleWeatherRequest(prompt, weatherIntent)
                 return
@@ -1355,6 +1361,18 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 val latestHasAttachments = latestUserMsg?.let {
                     ChatAttachment.listFromJson(it.attachmentsJson).isNotEmpty()
                 } ?: false
+                val multiPartWeatherIntent = if (!latestHasAttachments && WeatherAssistant.hasAdditionalTopic(latestPromptForSearch)) {
+                    WeatherAssistant.detectWeatherIntent(latestPromptForSearch)
+                } else null
+                var prefetchedWeatherContext = ""
+                if (multiPartWeatherIntent != null) {
+                    patchActiveStream(conversationId, text = "正在获取天气并准备综合回答…", reasoning = "")
+                    val wRes = WeatherAssistant.queryWeather(getApplication(), multiPartWeatherIntent)
+                    if (wRes is WeatherResult.Success) {
+                        prefetchedWeatherContext = "[实时天气数据]\n${wRes.formattedMessage}\n请先简要给出以上实时天气，再逐一完整回答用户消息里的其余所有问题。"
+                        webSearchTraceLine = "已同步查询实时天气（${wRes.forecast.locationName}）"
+                    }
+                }
                 val directPageUrl = if (!latestHasAttachments) {
                     WebSearchHelper.extractFirstSafeHttpUrl(latestPromptForSearch)
                 } else null
@@ -1494,13 +1512,17 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                                             config = fetchCfg
                                         )
                                     )
+                                    if (prefetchedWeatherContext.isNotBlank()) {
+                                        if (isNotEmpty()) append("\n\n")
+                                        append(prefetchedWeatherContext)
+                                    }
                                     if (webSearchContext.isNotBlank()) {
                                         if (isNotEmpty()) append("\n\n")
                                         append(webSearchContext)
                                     }
-                                    if (latestUserPrompt.length >= 80) {
+                                    if (latestUserPrompt.length >= 40 || WeatherAssistant.hasAdditionalTopic(latestUserPrompt)) {
                                         if (isNotEmpty()) append("\n\n")
-                                        append("[审题要求] 请完整逐字阅读用户的全部已知条件、新旧变化和已经尝试/排除的操作，切勿遗漏关键前提，也不要重复建议用户已经做过或明确否定的方案；如信息仍有矛盾或不足，请直接指出还需要验证的具体变量。")
+                                        append("[审题与完整性要求] 请从头到尾完整阅读用户的全部内容，绝不要只看前半句就作答或遗漏后半段问题。如果消息里包含多个问题点、症状描述或并行需求，请逐项分条全部回答完整；若出现“室温”“温度”“有点热”等词但上下文是在聊身体感受/室内环境/设备问题，请紧扣真实意图，切勿误答成天气预报。切勿重复建议用户已经做过或明确否定的方案。")
                                     }
                                 }
                                 AiApiClient.streamChat(
@@ -2905,7 +2927,8 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
 
         // Handle app self-control commands and live weather queries locally inside voice/video calls too
         if (!isAutoScan) {
-            val appCmd = AppControlAgent.detectCommand(userPrompt)
+            val isMultiPartCall = WeatherAssistant.hasAdditionalTopic(userPrompt)
+            val appCmd = if (!isMultiPartCall) AppControlAgent.detectCommand(userPrompt) else null
             if (appCmd != null) {
                 val reply = applyAppCommand(appCmd)
                 val spoken = if (appCmd is AppCommand.InspectAllModels) {
@@ -2938,7 +2961,7 @@ class OmniChatViewModel(application: Application) : AndroidViewModel(application
                 return spoken to "${WanyangIdentity.NAME} · 本地自控"
             }
 
-            val weatherIntent = WeatherAssistant.detectWeatherIntent(userPrompt)
+            val weatherIntent = if (!isMultiPartCall) WeatherAssistant.detectWeatherIntent(userPrompt) else null
             if (weatherIntent != null) {
                 onStatusUpdate("正在联网查询实时天气…")
                 val weatherRes = WeatherAssistant.queryWeather(getApplication(), weatherIntent)

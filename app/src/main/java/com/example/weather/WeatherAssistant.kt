@@ -85,14 +85,49 @@ object WanyangIdentity {
 }
 
 object WeatherAssistant {
-    private val WEATHER_KEYWORDS = listOf(
-        "天气预报", "天气", "气温", "温度", "多少度", "下雨", "下雪", "台风",
+    // Strong, unambiguous outdoor-weather terms
+    private val STRONG_WEATHER_KEYWORDS = listOf(
+        "天气预报", "天气", "气温", "多少度", "下雨", "下雪", "台风",
         "雷阵雨", "晴天", "阴天", "多云", "转晴", "阴晴", "冷不冷", "热不热",
-        "冷吗", "热吗", "刮风", "大风", "风大", "风力", "风速", "带伞",
-        "有雨", "有没有雨", "雨吗", "降水", "降雨", "阵雨", "小雨", "中雨",
-        "大雨", "暴雨", "雷雨", "毛毛雨", "雨夹雪", "降雪", "降温", "升温",
-        "湿度", "雾霾", "空气质量", "pm2.5", "紫外线", "能见度", "体感温度",
-        "最高温", "最低温", "穿什么", "weather", "forecast", "rain"
+        "刮风", "风大不大", "风力", "带伞", "有雨", "有没有雨", "雨吗",
+        "降水", "降雨", "阵雨", "小雨", "中雨", "大雨", "暴雨", "雷雨",
+        "毛毛雨", "雨夹雪", "降雪", "降温", "升温", "雾霾", "空气质量",
+        "pm2.5", "最高温", "最低温", "weather", "forecast"
+    )
+
+    // Ambiguous terms that commonly appear in medical, indoor, hardware, or casual chat
+    private val AMBIGUOUS_WEATHER_KEYWORDS = listOf(
+        "温度", "体感温度", "冷吗", "热吗", "大风", "风大", "风速",
+        "湿度", "紫外线", "能见度", "穿什么", "rain"
+    )
+
+    private val OUTDOOR_WEATHER_CONTEXT_CUES = listOf(
+        "今天", "今日", "明天", "明日", "后天", "大后天", "今晚", "明早",
+        "这周", "本周", "周末", "下周", "外面", "室外", "户外", "出门",
+        "这里", "这边", "这儿", "当地", "当前", "本地", "城市", "预报",
+        "市", "县", "区", "镇", "查一下", "查查", "播报", "会下", "要不要"
+    )
+
+    private val NON_WEATHER_CONTEXT_GUARDS = listOf(
+        // Coding / tech
+        "代码", "函数", "接口", "写一个", "写个", "开发", "报错", "bug", "api", "app", "组件",
+        // Health / body symptoms
+        "胸闷", "脸红", "脸通红", "发烫", "发烧", "体温", "头晕", "头痛", "咳嗽", "感冒",
+        "喉咙", "胃痛", "肚子", "皮肤", "过敏", "症状", "医生", "医院", "吃药", "检查",
+        "身体", "脸色", "心跳", "血压", "血糖", "出汗", "潮热", "红血丝", "面颊", "脸颊",
+        "脸部", "面部", "体感", "发炎", "疼痛", "发冷", "怕冷", "燥热", "发麻",
+        // Indoor / appliances / cooking / hardware
+        "室温", "室内", "空调", "暖气", "地暖", "冰箱", "烤箱", "水温", "油温",
+        "cpu", "gpu", "显卡", "主板", "电池", "色温", "湿度计", "加湿器", "除湿",
+        "烘干", "煮", "烤", "发酵", "保温", "洗澡", "泡脚",
+        // Non-weather fashion / occasion
+        "面试", "婚礼", "相亲", "约会", "年会", "上班穿"
+    )
+
+    private val MULTI_TOPIC_MARKERS = listOf(
+        "另外", "顺便", "还有个问题", "还有一个问题", "再问一下", "再问个",
+        "第二个问题", "第二个", "除此之外", "以及", "顺带", "对了", "话说",
+        "1.", "2.", "1、", "2、", "①", "②"
     )
 
     private val BROADCAST_KEYWORDS = listOf("播报", "读一下", "念一下", "语音", "告诉我")
@@ -134,20 +169,50 @@ object WeatherAssistant {
 
     private val geocodeCache = ConcurrentHashMap<String, ResolvedLocation>()
 
+    /**
+     * Returns true when the user's message likely asks additional non-weather questions
+     * alongside a weather request (e.g. "今天广州天气怎么样，另外推荐今晚好看的电影").
+     */
+    fun hasAdditionalTopic(rawPrompt: String): Boolean {
+        val trimmed = rawPrompt.trim()
+        val lower = trimmed.lowercase()
+        if (MULTI_TOPIC_MARKERS.any { lower.contains(it) }) return true
+        // Split into clauses and check if any substantial clause has zero weather cues
+        val clauses = trimmed.split(Regex("[？?！!；;。\n]+"))
+            .map { it.trim() }
+            .filter { it.length >= 4 }
+        if (clauses.size >= 2) {
+            val allWeatherTerms = STRONG_WEATHER_KEYWORDS + AMBIGUOUS_WEATHER_KEYWORDS + listOf("伞", "穿", "雨", "雪", "风", "冷", "热", "温")
+            val nonWeatherClauseCount = clauses.count { clause ->
+                val cl = clause.lowercase()
+                allWeatherTerms.none { cl.contains(it) }
+            }
+            if (nonWeatherClauseCount >= 1) return true
+        }
+        return false
+    }
+
     fun detectWeatherIntent(
         rawPrompt: String,
         today: LocalDate = LocalDate.now()
     ): WeatherIntent? {
         val trimmed = rawPrompt.trim()
-        if (trimmed.isEmpty() || trimmed.length > 120) return null
+        if (trimmed.isEmpty() || trimmed.length > 64) return null
         val lower = trimmed.lowercase()
 
-        // Avoid hijacking pure coding/writing prompts about weather apps
-        val codingGuards = listOf("代码", "函数", "接口", "写一个", "写个", "开发", "报错", "bug", "api", "app", "组件")
-        if (codingGuards.any { lower.contains(it) }) return null
+        // Avoid hijacking coding, medical/symptom, indoor/appliance, hardware, or fashion chats
+        if (NON_WEATHER_CONTEXT_GUARDS.any { lower.contains(it) }) return null
 
-        val isWeather = WEATHER_KEYWORDS.any { lower.contains(it) }
-        if (!isWeather) return null
+        val hasStrongCue = STRONG_WEATHER_KEYWORDS.any { lower.contains(it) }
+        val hasAmbiguousCue = AMBIGUOUS_WEATHER_KEYWORDS.any { lower.contains(it) }
+        if (!hasStrongCue && !hasAmbiguousCue) return null
+
+        // Ambiguous words like "温度"/"湿度"/"穿什么"/"热吗" must be short and anchored in outdoor weather context
+        if (!hasStrongCue) {
+            if (trimmed.length > 28) return null
+            val hasOutdoorContext = OUTDOOR_WEATHER_CONTEXT_CUES.any { lower.contains(it) }
+            if (!hasOutdoorContext) return null
+        }
 
         val (targetDate, dateLabel, textWithoutDate) = extractDate(trimmed, today)
         val place = extractPlaceName(textWithoutDate)
